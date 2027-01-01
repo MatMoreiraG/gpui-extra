@@ -2224,8 +2224,16 @@ pub(crate) fn mode_refresh_rate(mode: &randr::ModeInfo) -> Duration {
         return Duration::from_millis(16);
     }
 
-    let millihertz = mode.dot_clock as u64 * 1_000 / (mode.htotal as u64 * mode.vtotal as u64);
-    let micros = 1_000_000_000 / millihertz;
+    // A rate under 1 mHz or over 1 GHz comes from a broken mode. A zero interval would
+    // keep the refresh loop from ever catching up.
+    let pixels = u64::from(mode.htotal) * u64::from(mode.vtotal);
+    let millihertz = u64::from(mode.dot_clock) * 1_000 / pixels;
+    let micros = 1_000_000_000_u64
+        .checked_div(millihertz)
+        .filter(|micros| *micros > 0);
+    let Some(micros) = micros else {
+        return Duration::from_millis(16);
+    };
     log::info!("Refreshing every {}ms", micros / 1_000);
     Duration::from_micros(micros)
 }
