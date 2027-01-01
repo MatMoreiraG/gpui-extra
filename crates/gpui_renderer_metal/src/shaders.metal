@@ -68,10 +68,15 @@ struct BlurParams {
   Corners_ScaledPixels corners;
   float4 filter_params;
   float4 taps[96];
+  uint4 clips;
 };
+
+float clip_coverage(float2 position, uint2 clips,
+                    const device ScaledRoundedClip *rounded_clips);
 
 fragment float4 backdrop_blur_fragment(
     float4 position [[position]], constant BlurParams &blur [[buffer(0)]],
+    const device ScaledRoundedClip *rounded_clips [[buffer(GlobalInputIndex_RoundedClips)]],
     texture2d<float> input_color [[texture(0)]],
     texture2d<float, access::read> original [[texture(1)]]) {
   constexpr sampler linear_clamp(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -93,6 +98,7 @@ fragment float4 backdrop_blur_fragment(
   color *= blur.filter_params.x;
   if (vertical) {
     float coverage = saturate(0.5f - quad_sdf(p, blur.bounds, blur.corners));
+    coverage *= clip_coverage(p, blur.clips.xy, rounded_clips);
     return mix(source, color, blur.filter_params.z * coverage);
   }
   return color;

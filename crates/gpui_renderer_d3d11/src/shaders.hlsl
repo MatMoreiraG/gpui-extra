@@ -1515,6 +1515,7 @@ cbuffer BlurParams : register(b2) {
     Corners blur_corners;
     float4 blur_kernel;
     float4 blur_taps[96];
+    uint4 blur_clips;
 };
 
 // t4 holds the rounded clips for the whole frame.
@@ -1546,6 +1547,7 @@ float4 backdrop_blur_fragment(float4 position : SV_Position) : SV_Target {
     color *= blur_kernel.x;
     if (vertical) {
         float coverage = saturate(0.5 - quad_sdf(p, blur_bounds, blur_corners));
+        coverage *= clip_coverage(p, blur_clips.xy);
         return lerp(source, color, blur_kernel.z * coverage);
     }
     return color;

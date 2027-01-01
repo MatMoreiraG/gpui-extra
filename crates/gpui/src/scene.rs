@@ -201,7 +201,7 @@ struct Layer {
 pub struct BackdropBlur {
     /// The original shape, before clipping.
     pub bounds: Bounds<ScaledPixels>,
-    /// Rectangular clip of the filtered output. Rounded ancestor clips are not applied yet.
+    /// Rectangular and rounded ancestor clips of the filtered output.
     pub content_mask: GpuContentMask,
     /// Corner radii of the original shape.
     pub corner_radii: Corners<ScaledPixels>,
@@ -212,9 +212,9 @@ pub struct BackdropBlur {
 }
 
 /// Four float4s for bounds, clip edges, corners and filter parameters, then
-/// up to 96 pairs of Gaussian taps. Identical uniform layout on all backends.
+/// up to 96 pairs of Gaussian taps and a uint4 for the rounded clip range.
 #[doc(hidden)]
-pub type BackdropBlurPass = [[f32; 4]; 100];
+pub type BackdropBlurPass = [[f32; 4]; 101];
 
 impl BackdropBlur {
     fn key(&self) -> impl Eq {
@@ -246,7 +246,7 @@ impl BackdropBlur {
             opacity,
         } = *self;
         let clip = bounds.intersect(&content_mask.bounds);
-        let mut vertical = [[0.; 4]; 100];
+        let mut vertical = [[0.; 4]; 101];
         vertical[0] = [
             bounds.left().0,
             bounds.top().0,
@@ -283,6 +283,13 @@ impl BackdropBlur {
             total += 2. * pair;
         }
         vertical[3] = [1. / total, count as f32, opacity, 1.];
+        // Preserve the full integer range in the final uniform slot.
+        vertical[100] = [
+            f32::from_bits(content_mask.clip_start),
+            f32::from_bits(content_mask.clip_count),
+            0.,
+            0.,
+        ];
         let mut horizontal = vertical;
         horizontal[1][1] -= support as f32 * spacing;
         horizontal[1][3] += support as f32 * spacing;
@@ -856,7 +863,14 @@ impl Scene {
                     }
                 }
                 PaintOperation::RenderPassBoundary(boundary) => {
-                    self.insert_render_pass_boundary(*boundary);
+                    let mut boundary = *boundary;
+                    match &mut boundary {
+                        RenderPassBoundary::BackdropBlur(blur) => blur.content_mask.rebase(base),
+                        RenderPassBoundary::Backdrop
+                        | RenderPassBoundary::BeginGroup { opacity: _ }
+                        | RenderPassBoundary::EndGroup => {}
+                    }
+                    self.insert_render_pass_boundary(boundary);
                     operations = rest;
                 }
                 PaintOperation::StartLayer => {

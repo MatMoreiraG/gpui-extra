@@ -5162,7 +5162,7 @@ impl Window {
         self.paint_render_pass_boundary(crate::RenderPassBoundary::BackdropBlur(
             crate::BackdropBlur {
                 bounds: snapped,
-                content_mask: crate::GpuContentMask::new(content_mask.bounds),
+                content_mask,
                 corner_radii: self.snap_corner_radii(corner_radii, bounds.size, snapped.size),
                 radius,
                 opacity,
@@ -12850,8 +12850,17 @@ mod tests {
             FnView(Box::new(move |_, _| {
                 div()
                     .size_full()
-                    .bg(crate::red())
-                    .child(cached_box(&panel, 40.))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .child(
+                        div().size(px(40.)).bg(crate::red()).child(
+                            div()
+                                .size_full()
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .child(cached_box(&panel, 40.)),
+                        ),
+                    )
                     .into_any_element()
             }))
         });
@@ -12869,6 +12878,11 @@ mod tests {
                 };
                 assert_eq!(blur.radius, px(3.).scale(window.scale_factor()));
                 assert_eq!(blur.opacity, 0.5);
+                let scene = &window.rendered_frame.scene;
+                // The red quad already recorded the outer clip before cache replay.
+                assert_eq!(blur.content_mask, scene.quads[1].content_mask);
+                assert_eq!(blur.content_mask.clip_count, 2);
+                assert!(blur.content_mask.clip_start > 0);
             }
         })
         .unwrap();
