@@ -156,6 +156,7 @@ struct DirectXRenderPipelines {
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
+    rounded_clips: StructuredBuffer<gpui::RoundedClip<gpui::ScaledPixels>>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -757,6 +758,21 @@ impl D3D11Renderer {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
+        if !scene.rounded_clips.is_empty() {
+            self.pipelines.rounded_clips.write(
+                &devices.device,
+                &devices.device_context,
+                &scene.rounded_clips,
+            )?;
+            // SAFETY: t4 is the shared read-only clip array in each pixel shader.
+            unsafe {
+                devices.device_context.PSSetShaderResources(
+                    4,
+                    Some(slice::from_ref(&self.pipelines.rounded_clips.view)),
+                );
+            }
+        }
+
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
@@ -1165,6 +1181,7 @@ impl DirectXRenderPipelines {
             path_tile_pipeline,
             path_curves,
             path_paints,
+            rounded_clips: StructuredBuffer::new(device, "rounded_clips", 16)?,
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,

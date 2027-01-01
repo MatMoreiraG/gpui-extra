@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, DevicePixels, GpuContentMask, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -347,7 +347,7 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             Some(MTLBlendFactor::SourceAlpha),
         )?;
-        // Blending is off so that the transparent output replaces what was drawn beneath it.
+        // Destination-out erases only the covered fraction at the clip edge.
         let native_views_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -355,7 +355,7 @@ impl MetalRenderer {
             "native_view_vertex",
             "native_view_fragment",
             MTLPixelFormat::BGRA8Unorm,
-            None,
+            Some(MTLBlendFactor::Zero),
         )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
@@ -764,6 +764,16 @@ impl MetalRenderer {
                 ptr::NonNull::from(&depth_scale).cast(),
                 mem::size_of_val(&depth_scale),
                 GlobalInputIndex::DepthScale as usize,
+            );
+        }
+
+        // SAFETY: The generated ScaledRoundedClip layout matches the scene array.
+        // The encoder retains the buffer through command completion.
+        unsafe {
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_bindings.rounded_clips.buffer),
+                instance_bindings.rounded_clips.offset,
+                GlobalInputIndex::RoundedClips as usize,
             );
         }
 
@@ -1407,7 +1417,11 @@ fn build_pipeline_state(
     color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
     color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
     color_attachment.setSourceRGBBlendFactor(source_rgb.unwrap_or(MTLBlendFactor::One));
-    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(if source_rgb == Some(MTLBlendFactor::Zero) {
+        MTLBlendFactor::Zero
+    } else {
+        MTLBlendFactor::One
+    });
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     descriptor.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
@@ -1436,6 +1450,7 @@ struct InstanceBinding {
 }
 
 struct InstanceBindings {
+    rounded_clips: InstanceBinding,
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
     path_curves: InstanceBinding,
@@ -1456,6 +1471,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
     Ok(InstanceBindings {
+        rounded_clips: writer.write(&scene.rounded_clips)?,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1614,12 +1630,12 @@ impl InstanceBufferWriter {
     }
 }
 
-/// Vertex buffer slots bound once per render pass and shared by every
-/// pipeline. Each primitive's own slots start after these.
+/// Shared vertex and fragment buffer slots. Primitive-specific buffers use slots 2 through 4.
 #[repr(C)]
 enum GlobalInputIndex {
     ViewportSize = 0,
     DepthScale = 1,
+    RoundedClips = 5,
 }
 
 #[repr(C)]
@@ -1664,7 +1680,7 @@ enum PathTileInputIndex {
 #[repr(C)]
 pub struct SurfaceBounds {
     pub bounds: Bounds<ScaledPixels>,
-    pub content_mask: ContentMask<ScaledPixels>,
+    pub content_mask: GpuContentMask,
 }
 
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -1804,7 +1820,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(gpui::Quad {
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: GpuContentMask::new(bounds),
             background: gpui::red().into(),
             ..Default::default()
         });
@@ -1888,7 +1904,7 @@ mod tests {
         scene.insert_primitive(PaintSurface {
             order: 0,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: GpuContentMask::new(bounds),
             image_buffer: image_buffer.clone(),
         });
         drop(image_buffer);

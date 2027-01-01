@@ -1978,7 +1978,7 @@ mod tests {
                                 point(px(x_clip.start), px(y_clip.start)),
                                 point(px(x_clip.end), px(y_clip.end)),
                             );
-                            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
                                 let glyph = &line.runs[0].glyphs[0];
                                 let baseline =
                                     (px(height) - line.ascent - line.descent) / 2. + line.ascent;

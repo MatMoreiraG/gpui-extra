@@ -3573,6 +3573,7 @@ mod tests {
     struct SceneSnapshot {
         frame: crate::window::FrameOracleSnapshot,
         counts: PrimitiveCounts,
+        rounded_clips: Vec<crate::RoundedClip<ScaledPixels>>,
         quads: Vec<crate::Quad>,
         shadows: Vec<crate::Shadow>,
         underlines: Vec<crate::Underline>,
@@ -3624,6 +3625,7 @@ mod tests {
             Self {
                 frame: frame.oracle_snapshot(),
                 counts,
+                rounded_clips: scene.rounded_clips.clone(),
                 quads: scene.quads.clone(),
                 shadows: scene.shadows.clone(),
                 underlines: scene.underlines.clone(),
@@ -3651,7 +3653,7 @@ mod tests {
         Monochrome(
             u32,
             Bounds<ScaledPixels>,
-            ContentMask<ScaledPixels>,
+            crate::GpuContentMask,
             Hsla,
             crate::TransformationMatrix,
             crate::SpriteAnimationId,
@@ -3659,14 +3661,14 @@ mod tests {
         Subpixel(
             u32,
             Bounds<ScaledPixels>,
-            ContentMask<ScaledPixels>,
+            crate::GpuContentMask,
             Hsla,
             crate::TransformationMatrix,
         ),
         Polychrome(
             u32,
             Bounds<ScaledPixels>,
-            ContentMask<ScaledPixels>,
+            crate::GpuContentMask,
             crate::PaddedBool32,
             f32,
             Corners<ScaledPixels>,
@@ -4533,7 +4535,7 @@ mod tests {
             .records
             .hitboxes()
             .into_iter()
-            .map(|hitbox| (hitbox.bounds, hitbox.content_mask, hitbox.behavior))
+            .map(|hitbox| (hitbox.bounds, hitbox.content_mask.clone(), hitbox.behavior))
             .collect();
         (SceneSnapshot::from_window(window), hitboxes)
     }

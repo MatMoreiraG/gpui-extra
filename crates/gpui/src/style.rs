@@ -680,7 +680,7 @@ impl Style {
                     max.y -= self.border_widths.bottom.to_pixels(rem_size);
                 }
 
-                let bounds = match (
+                let inner = match (
                     self.overflow.x == Overflow::Visible,
                     self.overflow.y == Overflow::Visible,
                 ) {
@@ -700,7 +700,27 @@ impl Style {
                     (false, false) => Bounds::from_corners(min, max),
                 };
 
-                Some(ContentMask { bounds })
+                if self.corner_radii == Corners::default() || inner.is_empty() {
+                    return Some(ContentMask::new(inner));
+                }
+                let outer = self
+                    .corner_radii
+                    .to_pixels(rem_size)
+                    .clamp_radii_for_quad_size(bounds.size);
+                let left = inner.left() - bounds.left();
+                let right = bounds.right() - inner.right();
+                let top = inner.top() - bounds.top();
+                let bottom = bounds.bottom() - inner.bottom();
+                // A circular inner corner must clear both adjacent border strips.
+                Some(ContentMask::rounded(
+                    inner,
+                    Corners {
+                        top_left: outer.top_left - top.max(left),
+                        top_right: outer.top_right - top.max(right),
+                        bottom_right: outer.bottom_right - bottom.max(right),
+                        bottom_left: outer.bottom_left - bottom.max(left),
+                    },
+                ))
             }
         }
     }
@@ -1248,6 +1268,31 @@ mod tests {
     use crate::{Styled, blue, green, px, red, yellow};
 
     use super::*;
+
+    #[test]
+    fn rounded_overflow_uses_the_inner_border_edge() {
+        let style = Style {
+            overflow: point(Overflow::Hidden, Overflow::Hidden),
+            border_color: Some(red()),
+            border_widths: Edges::all(px(4.).into()),
+            corner_radii: Corners {
+                top_left: px(100.).into(),
+                top_right: px(12.).into(),
+                bottom_left: px(0.).into(),
+                bottom_right: px(3.).into(),
+            },
+            ..Style::default()
+        };
+        let bounds = Bounds::new(Point::default(), crate::size(px(40.), px(40.)));
+        let mask = style.overflow_mask(bounds, px(16.)).unwrap();
+        assert_eq!(mask.bounds, bounds.dilate(px(-4.)));
+        assert!(!mask.contains(&point(px(8.), px(8.))));
+        assert!(mask.contains(&point(px(9.), px(9.))));
+        // The top-right inner radius is eight pixels, centered at (28, 12).
+        assert!(mask.contains(&point(px(33.), px(7.))));
+        assert!(!mask.contains(&point(px(34.), px(6.))));
+        assert!(mask.contains(&point(px(35.), px(35.))));
+    }
 
     #[test]
     fn test_basic_highlight_style_combination() {

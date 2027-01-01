@@ -5,6 +5,12 @@
 // All buffers share `@group(1) @binding(0)` because each pipeline binds only the
 // buffer its own entry points read.
 
+@group(0) @binding(2) var<storage, read> b_clips: array<RoundedClip>;
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    return b_clips[index];
+}
+
 @group(1) @binding(0) var<storage, read> b_quads: array<Quad>;
 @group(1) @binding(0) var<storage, read> b_shadows: array<Shadow>;
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;

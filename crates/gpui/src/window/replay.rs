@@ -95,6 +95,7 @@ struct ViewRecording {
     prepaint_layouts: (u64, Range<LineLayoutIndex>),
     paint_layouts: (u64, Range<LineLayoutIndex>),
     cache_key: ViewCacheKey,
+    painted_mask: ContentMask<Pixels>,
     /// Reads from both phases, restored during prepaint replay so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
 }
@@ -177,6 +178,7 @@ impl Window {
                         record,
                         prepaint_layouts,
                         paint_layouts: (0, LineLayoutIndex::default()..LineLayoutIndex::default()),
+                        painted_mask: cache_key.content_mask.clone(),
                         cache_key,
                         accessed_entities,
                     },
@@ -217,8 +219,8 @@ impl Window {
                     let opacity_bits = window.element_opacity().to_bits();
 
                     // Hover and drag-over styles use the current frame's hit test, which isn't
-                    // known until prepaint finishes. Keep the opacity that actually produced the
-                    // output and schedule a correction if replay used a different opacity.
+                    // known until prepaint finishes. Keep the mask that produced the hitboxes
+                    // in the prepaint key and track the actual painted mask separately.
                     if let Some(element) = element {
                         let layout_start = window.text_system.layout_index();
                         let accessed_entities = window.record_paint(recording.record, |window| {
@@ -233,6 +235,7 @@ impl Window {
                             layout_start..window.text_system.layout_index(),
                         );
                         recording.cache_key.opacity_bits = opacity_bits;
+                        recording.painted_mask = window.content_mask();
                     } else {
                         window.reuse_paint_record(
                             recording.record,
@@ -240,7 +243,9 @@ impl Window {
                             &mut recording.paint_layouts,
                         );
                         window.rebind_reused_outer_groups(recording.record, cx);
-                        if recording.cache_key.opacity_bits != opacity_bits {
+                        if recording.cache_key.opacity_bits != opacity_bits
+                            || recording.painted_mask != window.content_mask()
+                        {
                             window.request_animation_frame();
                         }
                     }
