@@ -509,7 +509,11 @@ impl Scene {
 
     /// The background of a [`Quad`] in this scene that paints `gradient`, with the
     /// gradient's stops beyond its second stored in this scene.
-    pub fn gradient_background(&mut self, gradient: &MultiStopGradient, opacity: f32) -> Background {
+    pub fn gradient_background(
+        &mut self,
+        gradient: &MultiStopGradient,
+        opacity: f32,
+    ) -> Background {
         store_gradient(&mut self.gradient_stops, gradient, opacity)
     }
 

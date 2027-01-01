@@ -4,9 +4,9 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuContentMask, PaintSurface, PaintedPath,
-    PaintedPoints, PrimitiveBatch, RenderPassBoundary, ScaledPixels, Scene, Size, quad_depth,
-    quad_depth_scale, size,
+    AtlasTextureId, Bounds, DevicePixels, GpuContentMask, PaintSurface, PaintedPath, PaintedPoints,
+    PrimitiveBatch, RenderPassBoundary, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale,
+    size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};

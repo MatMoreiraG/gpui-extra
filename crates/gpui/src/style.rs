@@ -9,8 +9,8 @@ use crate::{
     AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
     CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
     FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, MultiStopGradient, Pixels,
-    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
-    TextRun, UnderlineStyle, black, phi, point, px, rems, size,
+    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
 use refineable::{IsEmpty, Refineable};

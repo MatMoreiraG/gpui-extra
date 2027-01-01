@@ -3447,13 +3447,13 @@ impl RenderingParameters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use gpui::PlatformHeadlessRenderer;
     use gpui::{
         BorderStyle, ColorSpace, Edges, GpuContentMask, MonochromeSprite, PathCurve, PathPaint,
         PathTile, PolychromeSprite, Quad, Shadow, SubpixelSprite, Underline, linear_color_stop,
         linear_gradient, multi_stop_linear_gradient, radial_gradient,
     };
-    #[cfg(target_os = "linux")]
-    use gpui::PlatformHeadlessRenderer;
 
     #[test]
     fn gradient_stops_follow_the_rounded_clips_in_records_of_their_size() {

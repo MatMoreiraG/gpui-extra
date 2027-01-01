@@ -1462,11 +1462,8 @@ mod tests {
     fn test_background_radial_gradient() {
         let from = linear_color_stop(rgba(0xff0099ff), 0.0);
         let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
-        let background = radial_gradient(
-            crate::point(0.25, 0.75),
-            crate::size(0.5, 2.0),
-            [from, to],
-        );
+        let background =
+            radial_gradient(crate::point(0.25, 0.75), crate::size(0.5, 2.0), [from, to]);
         assert_eq!(background.tag, BackgroundTag::RadialGradient);
         assert_eq!(background.colors, [from, to]);
         assert_eq!(background.as_solid(), None);
@@ -1517,7 +1514,10 @@ mod tests {
         );
         assert_eq!(bounds_from_solid(linear.background.solid), bounds);
         // Opacity fades colors and leaves the box.
-        assert_eq!(linear.background.opacity(0.5).solid, linear.background.solid);
+        assert_eq!(
+            linear.background.opacity(0.5).solid,
+            linear.background.solid
+        );
         assert_eq!(linear.background.as_solid(), None);
 
         let radial = multi_stop_radial_gradient(
