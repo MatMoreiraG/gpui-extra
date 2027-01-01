@@ -1216,6 +1216,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        spacing: &[SpacingRun],
         wrap_width: Option<Pixels>,
         max_lines: Option<usize>,
     ) -> Arc<WrappedLineLayout>
@@ -1231,6 +1232,7 @@ impl LineLayoutCache {
             wrap_width,
             max_lines,
             force_width: None,
+            spacing,
         } as &dyn AsCacheKeyRef;
 
         let mut state = self.state.borrow_mut();
@@ -1255,6 +1257,7 @@ impl LineLayoutCache {
                 &text,
                 font_size,
                 runs,
+                spacing,
                 None,
                 |line| {
                     let wrap_boundaries = wrap_width.map_or_else(SmallVec::new, |width| {
@@ -1274,6 +1277,7 @@ impl LineLayoutCache {
                 wrap_width,
                 max_lines,
                 force_width: None,
+                spacing: SmallVec::from(spacing),
             });
 
             state
@@ -1291,6 +1295,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        spacing: &[SpacingRun],
         force_width: Option<Pixels>,
     ) -> Arc<LineLayout>
     where
@@ -1303,6 +1308,7 @@ impl LineLayoutCache {
             text,
             font_size,
             runs,
+            spacing,
             force_width,
             |line| line.layout.clone(),
         )
@@ -1314,6 +1320,7 @@ impl LineLayoutCache {
         text: Text,
         font_size: Pixels,
         runs: &[FontRun],
+        spacing: &[SpacingRun],
         force_width: Option<Pixels>,
         f: impl FnOnce(&CachedLine) -> R,
     ) -> R
@@ -1328,6 +1335,7 @@ impl LineLayoutCache {
             wrap_width: None,
             max_lines: None,
             force_width,
+            spacing,
         } as &dyn AsCacheKeyRef;
 
         let LineLayoutCacheState {
@@ -1347,6 +1355,7 @@ impl LineLayoutCache {
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
             }
+            apply_letter_spacing_to_layout(&mut layout, &text, spacing);
 
             let key = Arc::new(CacheKey {
                 text,
@@ -1355,6 +1364,7 @@ impl LineLayoutCache {
                 wrap_width: None,
                 max_lines: None,
                 force_width,
+                spacing: SmallVec::from(spacing),
             });
             (
                 key,
@@ -1418,6 +1428,109 @@ fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
     }
 }
 
+/// The letter spacing of a run of text. Lines without any spacing have no such runs.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(super) struct SpacingRun {
+    len: usize,
+    spacing: Pixels,
+}
+
+pub(super) type SpacingRuns = SmallVec<[SpacingRun; 1]>;
+
+/// Appends the spacing of the next `len` bytes of a line.
+pub(super) fn push_spacing_run(runs: &mut SpacingRuns, len: usize, spacing: Pixels) {
+    match runs.last_mut() {
+        Some(last) if last.spacing == spacing => last.len += len,
+        _ => runs.push(SpacingRun { len, spacing }),
+    }
+}
+
+/// Drops runs that space nothing, so unspaced lines skip the spacing pass.
+pub(super) fn clear_unspaced_runs(runs: &mut SpacingRuns) {
+    if runs.iter().all(|run| run.spacing == Pixels::ZERO) {
+        runs.clear();
+    }
+}
+
+/// The space to add after a grapheme starting with `first`.
+///
+/// Cursive scripts get none, as it would break their joined letters apart, and neither do
+/// invisible formatting characters.
+pub(super) fn letter_spacing_after(first: char, spacing: Pixels) -> Pixels {
+    match first {
+        // Arabic, Syriac, N'Ko, Mandaic and their extensions.
+        '\u{0600}'..='\u{077F}'
+        | '\u{07C0}'..='\u{07FF}'
+        | '\u{0840}'..='\u{08FF}'
+        // Mongolian, Phags-pa, Arabic presentation forms, Hanifi Rohingya and Adlam.
+        | '\u{1800}'..='\u{18AF}'
+        | '\u{A840}'..='\u{A87F}'
+        | '\u{FB50}'..='\u{FDFF}'
+        | '\u{FE70}'..='\u{FEFE}'
+        | '\u{10D00}'..='\u{10D3F}'
+        | '\u{1E900}'..='\u{1E95F}'
+        // Zero-width spaces, joiners and bidirectional controls.
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{2069}'
+        | '\u{FEFF}' => Pixels::ZERO,
+        _ => spacing,
+    }
+}
+
+/// Adds letter spacing after each grapheme of a shaped line, as CSS `letter-spacing`
+/// does, moving the glyphs that follow it in paint order and widening the line.
+fn apply_letter_spacing_to_layout(layout: &mut LineLayout, text: &str, runs: &[SpacingRun]) {
+    if runs.is_empty() {
+        return;
+    }
+    let mut runs = runs.iter();
+    let mut run_end = 0;
+    let mut spacing = Pixels::ZERO;
+    // Where each grapheme starts and the space that follows it.
+    let graphemes = text
+        .grapheme_indices(true)
+        .map(|(start, grapheme)| {
+            while start >= run_end
+                && let Some(run) = runs.next()
+            {
+                run_end += run.len;
+                spacing = run.spacing;
+            }
+            let after = grapheme
+                .chars()
+                .next()
+                .map_or(Pixels::ZERO, |first| letter_spacing_after(first, spacing));
+            (start, after)
+        })
+        .collect_vec();
+
+    let mut offset = Pixels::ZERO;
+    // The grapheme of the last glyph visited, whose space hasn't been added yet.
+    let mut pending: Option<(usize, Pixels)> = None;
+    for glyph in layout
+        .runs
+        .iter_mut()
+        .flat_map(|run| run.glyphs.glyphs.iter_mut())
+    {
+        let grapheme = graphemes
+            .partition_point(|&(start, _)| start <= glyph.index)
+            .checked_sub(1)
+            .and_then(|ix| graphemes.get(ix).copied());
+        if let Some((start, after)) = pending
+            && grapheme.is_none_or(|(next, _)| next != start)
+        {
+            offset += after;
+        }
+        pending = grapheme;
+        glyph.position.x += offset;
+    }
+    if let Some((_, after)) = pending {
+        offset += after;
+    }
+    layout.width = (layout.width + offset).max(Pixels::ZERO);
+}
+
 /// A run of text with a single font.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[expect(missing_docs)]
@@ -1438,6 +1551,7 @@ struct CacheKey {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+    spacing: SpacingRuns,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -1448,6 +1562,7 @@ struct CacheKeyRef<'a> {
     wrap_width: Option<Pixels>,
     max_lines: Option<usize>,
     force_width: Option<Pixels>,
+    spacing: &'a [SpacingRun],
 }
 
 impl PartialEq for dyn AsCacheKeyRef + '_ {
@@ -1473,6 +1588,7 @@ impl AsCacheKeyRef for CacheKey {
             wrap_width,
             max_lines,
             force_width,
+            spacing,
         } = self;
         CacheKeyRef {
             text,
@@ -1481,6 +1597,7 @@ impl AsCacheKeyRef for CacheKey {
             wrap_width: *wrap_width,
             max_lines: *max_lines,
             force_width: *force_width,
+            spacing: spacing.as_slice(),
         }
     }
 }
@@ -2456,11 +2573,11 @@ mod tests {
         }];
 
         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(px(0.)), None);
 
         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+        warm_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(-px(0.)), None);
+        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, &[], Some(px(0.)), None);
 
         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
     }
@@ -2473,7 +2590,8 @@ mod tests {
             font_id: FontId(1),
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
-        let shape = |width, clamp| cache.layout_wrapped_line(text, px(14.), &runs, width, clamp);
+        let shape =
+            |width, clamp| cache.layout_wrapped_line(text, px(14.), &runs, &[], width, clamp);
         let plan = || {
             let state = cache.state.borrow();
             let line = state.current_frame.lines.values().next().unwrap();
@@ -2506,10 +2624,92 @@ mod tests {
         }];
         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
 
-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, &[], Some(px(50.)), None);
         assert!(unclamped.wrap_boundaries.len() > 1);
 
-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, &[], Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    /// At 10px, the no-op text system advances each of these characters by 6px.
+    fn spaced_run(len: usize, letter_spacing: f32) -> TextRun {
+        TextRun {
+            len,
+            letter_spacing: px(letter_spacing),
+            ..Default::default()
+        }
+    }
+
+    fn glyph_positions(layout: &LineLayout) -> Vec<f32> {
+        layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| f32::from(glyph.position.x))
+            .collect()
+    }
+
+    #[test]
+    fn letter_spacing_moves_glyphs_and_carets() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape = |spacing| system.layout_line("abc", px(10.), &[spaced_run(3, spacing)], None);
+
+        let spaced = shape(2.);
+        assert_eq!(glyph_positions(&spaced), [0., 8., 16.]);
+        assert_eq!(spaced.width, px(24.));
+        assert_eq!(spaced.x_for_index(1), px(8.));
+        assert_eq!(spaced.index_for_x(px(7.)), Some(0));
+        assert_eq!(spaced.index_for_x(px(8.)), Some(1));
+        assert_eq!(spaced.closest_index_for_x(px(11.)), 1);
+        assert_eq!(spaced.closest_index_for_x(px(13.)), 2);
+        // Spacing is part of the cache key.
+        assert_eq!(shape(0.).width, px(18.));
+        assert_eq!(glyph_positions(&shape(-1.)), [0., 5., 10.]);
+        assert_eq!(shape(-1.).width, px(15.));
+    }
+
+    #[test]
+    fn letter_spacing_follows_graphemes_and_runs() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape =
+            |text: &'static str, runs: &[TextRun]| system.layout_line(text, px(10.), runs, None);
+
+        let combining = shape("e\u{301}x", &[spaced_run(4, 2.)]);
+        assert_eq!(glyph_positions(&combining), [0., 6., 14.]);
+        assert_eq!(combining.width, px(22.));
+
+        let first_spaced = shape("abc", &[spaced_run(1, 4.), spaced_run(2, 0.)]);
+        assert_eq!(glyph_positions(&first_spaced), [0., 10., 16.]);
+        assert_eq!(first_spaced.width, px(22.));
+
+        // Arabic letters stay joined.
+        let cursive = shape("\u{627}\u{628}", &[spaced_run(4, 2.)]);
+        assert_eq!(cursive.width, px(12.));
+    }
+
+    #[test]
+    fn wrapping_accounts_for_letter_spacing() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let shape = |text: &'static str, runs: &[TextRun]| {
+            system
+                .shape_text(text.into(), px(10.), runs, Some(px(39.)), None)
+                .unwrap()
+        };
+
+        assert_eq!(shape("aa bb", &[spaced_run(5, 0.)])[0].row_count(), 1);
+        let spaced = shape("aa bb", &[spaced_run(5, 2.)]);
+        let widths: Vec<_> = spaced[0].rows().map(VisualRow::width).collect();
+        assert_eq!(widths, [px(24.), px(16.)]);
+        assert_eq!(
+            spaced[0].position_for_index(4, px(20.)),
+            Some(point(px(8.), px(20.)))
+        );
+
+        let lines = shape("ab\ncd", &[spaced_run(3, 2.), spaced_run(2, 0.)]);
+        assert_eq!(lines[0].width(), px(16.));
+        assert_eq!(lines[1].width(), px(12.));
     }
 }

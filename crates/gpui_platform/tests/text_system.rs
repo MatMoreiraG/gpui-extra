@@ -2387,3 +2387,46 @@ impl MissingGlyphSink for CollectedMissingGlyphs {
             .extend(missing_glyphs);
     }
 }
+
+#[test]
+fn letter_spacing_splits_ligatures_and_spaces_glyphs() -> Result<()> {
+    let platform_text_system = gpui_platform::current_text_system();
+    platform_text_system.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system)));
+    let shape = |text: &'static str, letter_spacing: Pixels| {
+        let runs = [TextRun {
+            len: text.len(),
+            font: font("Lilex"),
+            letter_spacing,
+            ..Default::default()
+        }];
+        text_system.layout_line(text, px(16.), &runs, None)
+    };
+    let glyphs = |layout: &LineLayout| {
+        layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .map(|glyph| (glyph.id, glyph.position.x))
+            .collect::<Vec<_>>()
+    };
+
+    let single = shape(">", px(0.));
+    let ligature = shape(">>", px(0.));
+    let spaced = shape(">>", px(3.));
+    let [(greater_than, _)] = glyphs(&single)[..] else {
+        anyhow::bail!("> shaped to {:?}", glyphs(&single));
+    };
+    assert_ne!(
+        glyphs(&ligature).first().map(|glyph| glyph.0),
+        Some(greater_than),
+        ">> is drawn as a ligature without spacing"
+    );
+    let [(first, _), (second, second_x)] = glyphs(&spaced)[..] else {
+        anyhow::bail!(">> shaped to {:?}", glyphs(&spaced));
+    };
+    assert_eq!([first, second], [greater_than; 2]);
+    assert!((second_x - (single.width + px(3.))).abs() < px(0.01));
+    assert!((spaced.width - (single.width + px(3.)) * 2.).abs() < px(0.01));
+    Ok(())
+}

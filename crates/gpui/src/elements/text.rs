@@ -2009,4 +2009,48 @@ mod tests {
             make_text_unstable_id(true).id
         );
     }
+
+    #[crate::test]
+    fn inherited_letter_spacing_reaches_measurement_hit_testing_and_truncation(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let mut window = cx.add_empty_window();
+        let mut draw = |spacing: Pixels, truncate_to: Option<Pixels>| {
+            let text = StyledText::new("abcdefgh");
+            let layout = text.layout().clone();
+            window.draw(point(px(0.), px(0.)), size(px(500.), px(100.)), |_, _| {
+                let child = div().child(text);
+                let child = match truncate_to {
+                    Some(width) => child.w(width).truncate(),
+                    None => child,
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .letter_spacing(spacing)
+                    .child(child)
+            });
+            layout
+        };
+
+        let plain = draw(px(0.), None);
+        let spaced = draw(px(4.), None);
+        let plain_width = plain.line_layouts()[0].width();
+        assert_eq!(spaced.line_layouts()[0].width(), plain_width + px(32.));
+
+        let third = spaced.position_for_index(3).unwrap();
+        assert_eq!(third.x, plain.position_for_index(3).unwrap().x + px(12.));
+        assert_eq!(
+            spaced.index_for_position(third + point(px(1.), px(1.))),
+            Ok(3)
+        );
+
+        // A box the unspaced text fills exactly is too narrow for the spaced text.
+        let width = plain_width.ceil();
+        assert_eq!(draw(px(0.), Some(width)).len(), 8);
+        let truncated = draw(px(4.), Some(width));
+        assert!(truncated.line_layouts()[0].width() <= width);
+        assert!(truncated.len() < 8);
+    }
 }

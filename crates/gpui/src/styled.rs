@@ -609,6 +609,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the extra space after each character of this element's text, like CSS
+    /// `letter-spacing`. See [`TextStyle::letter_spacing`](crate::TextStyle::letter_spacing).
+    ///
+    /// This value cascades to its child elements.
+    fn letter_spacing(mut self, spacing: Pixels) -> Self {
+        self.text_style().letter_spacing = Some(spacing);
+        self
+    }
+
     /// Sets the font style of the element to italic.
     /// [Docs](https://tailwindcss.com/docs/font-style#italicizing-text)
     fn italic(mut self) -> Self {
