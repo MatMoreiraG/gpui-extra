@@ -112,6 +112,17 @@ impl FontFeatures {
         Self::new([(FontFeatureTag::CALT, 0)])
     }
 
+    /// Disables the ligatures that fonts may do without, keeping any of their features
+    /// that are already set.
+    pub(crate) fn without_optional_ligatures(&self) -> Self {
+        let disabled = [*b"liga", *b"clig", *b"dlig", *b"hlig", *b"calt"]
+            .into_iter()
+            .map(FontFeatureTag::expect_valid)
+            .filter(|ligature| self.0.iter().all(|(tag, _)| tag != ligature))
+            .map(|ligature| (ligature, 0));
+        Self::new(self.0.iter().copied().chain(disabled))
+    }
+
     /// Get the tag name list of the font OpenType features
     /// only enabled or disabled features are returned
     pub fn tag_value_list(&self) -> &[(FontFeatureTag, u32)] {
@@ -264,5 +275,13 @@ mod tests {
             serde_json::to_string(&features).unwrap(),
             r#"{"calt":0,"ss01":2}"#
         );
+    }
+
+    #[test]
+    fn disabling_optional_ligatures_keeps_explicit_settings() {
+        let features = FontFeatures::new([(FontFeatureTag::CALT, 1)]).without_optional_ligatures();
+        assert_eq!(features.is_calt_enabled(), Some(true));
+        assert_eq!(features.tag_value_list().len(), 5);
+        assert_eq!(features.without_optional_ligatures(), features);
     }
 }

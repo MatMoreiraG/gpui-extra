@@ -305,6 +305,7 @@ impl TextInput {
             background_color: None,
             underline: None,
             strikethrough: None,
+            letter_spacing: px(0.),
         };
         let Some(marked_range) = &self.marked_range else {
             return vec![run];

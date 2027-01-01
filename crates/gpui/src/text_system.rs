@@ -963,12 +963,14 @@ impl WindowTextSystem {
         }
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
+        let mut spacing_runs = SpacingRuns::new();
 
         let mut lines = SmallVec::new();
         let mut remaining = line_clamp;
 
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
+            spacing_runs.clear();
 
             let mut decoration_runs = <Vec<DecorationRun>>::new();
             let mut run_start = line_start;
@@ -999,7 +1001,9 @@ impl WindowTextSystem {
                     true
                 };
 
-                let font_id = self.resolve_font(&run.font);
+                push_spacing_run(&mut spacing_runs, run_len_within_line, run.letter_spacing);
+
+                let font_id = self.resolve_run_font(run);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
                     && !decoration_changed
@@ -1020,9 +1024,15 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
-            let layout = self
-                .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+            clear_unspaced_runs(&mut spacing_runs);
+            let layout = self.line_layout_cache.layout_wrapped_line(
+                &line_text,
+                font_size,
+                &font_runs,
+                &spacing_runs,
+                wrap_width,
+                remaining,
+            );
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {
@@ -1080,9 +1090,18 @@ impl WindowTextSystem {
         SharedString: From<Text>,
     {
         let font_runs = self.font_runs(runs);
-        let layout = self
-            .line_layout_cache
-            .layout_line(text, font_size, &font_runs, force_width);
+        let mut spacing_runs = SpacingRuns::new();
+        for run in runs {
+            push_spacing_run(&mut spacing_runs, run.len, run.letter_spacing);
+        }
+        clear_unspaced_runs(&mut spacing_runs);
+        let layout = self.line_layout_cache.layout_line(
+            text,
+            font_size,
+            &font_runs,
+            &spacing_runs,
+            force_width,
+        );
         self.font_runs_buffer.set(font_runs);
         layout
     }
@@ -1106,7 +1125,7 @@ impl WindowTextSystem {
                 true
             };
 
-            let font_id = self.resolve_font(&run.font);
+            let font_id = self.resolve_run_font(run);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
                 && !decoration_changed
@@ -1123,9 +1142,21 @@ impl WindowTextSystem {
         font_runs
     }
 
+    /// Resolves the font `run` is shaped with. As with CSS `letter-spacing`, spaced text
+    /// is shaped without optional ligatures, since no space can go between letters that
+    /// are drawn as one glyph.
+    fn resolve_run_font(&self, run: &TextRun) -> FontId {
+        if run.letter_spacing == Pixels::ZERO {
+            return self.resolve_font(&run.font);
+        }
+        let mut font = run.font.clone();
+        font.features = font.features.without_optional_ligatures();
+        self.resolve_font(&font)
+    }
+
     fn single_char_width(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> Pixels {
         self.line_layout_cache
-            .layout_line(text, font_size, runs, None)
+            .layout_line(text, font_size, runs, &[], None)
             .width
     }
 
@@ -1354,6 +1385,8 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Extra space after each grapheme, as in [`crate::TextStyle::letter_spacing`].
+    pub letter_spacing: Pixels,
 }
 
 #[cfg(all(target_os = "macos", test))]

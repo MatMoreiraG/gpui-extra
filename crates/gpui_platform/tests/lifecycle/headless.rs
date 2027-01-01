@@ -124,6 +124,7 @@ async fn exercise(cx: &mut AsyncApp) {
                     background_color: None,
                     underline: None,
                     strikethrough: None,
+                    letter_spacing: px(0.),
                 };
                 window
                     .text_system()
