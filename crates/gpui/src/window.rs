@@ -5118,6 +5118,18 @@ impl Window {
         self.rendered_frame.active_deferred_draws.push(draw_id);
     }
 
+    /// Ends the current render pass here, including inside a cached view or layer.
+    /// The next pass can sample everything painted so far. Call only during paint.
+    pub fn paint_render_pass_boundary(&mut self, boundary: crate::RenderPassBoundary) {
+        self.invalidator.debug_assert_paint();
+        let frame = &mut self.rendered_frame;
+        if frame.records.is_at_root() {
+            frame.scene.insert_render_pass_boundary(boundary);
+        } else {
+            frame.records.insert_render_pass_boundary(boundary);
+        }
+    }
+
     /// Creates a new painting layer. A "layer" is a batch of geometry that are
     /// non-overlapping and have the same draw order. This is typically used
     /// for performance reasons.

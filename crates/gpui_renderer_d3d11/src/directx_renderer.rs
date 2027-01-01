@@ -11,8 +11,9 @@ use std::{
 use anyhow::{Context, Result};
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, RenderPassBoundary,
+    Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -144,9 +145,15 @@ struct DirectXResources {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    backdrop: Option<BackdropTexture>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
+}
+
+struct BackdropTexture {
+    texture: ID3D11Texture2D,
+    view: ID3D11ShaderResourceView,
 }
 
 struct DirectXRenderPipelines {
@@ -511,61 +518,76 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
-            let _annotation = annotation.as_ref().map(|annotation| {
-                Annotation::new(
-                    annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
-                )
-            });
-            self.draw_opaque_quads(scene.quads.len())?;
-        }
-
-        let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            let _annotation = annotation
-                .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
-
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+        for segment in scene.segments() {
+            if let Some(boundary) = segment.boundary {
+                let devices = self.devices.as_ref().context("devices missing")?;
+                let resources = self.resources.as_mut().context("resources missing")?;
+                match boundary {
+                    RenderPassBoundary::Backdrop => {
+                        // The destination already contains the accumulated color.
+                        // Effects can now bind the returned SRV without aliasing it.
+                        resources.capture_backdrop(devices)?;
+                    }
+                }
+            }
+            let quads = segment.quads();
+            if !quads.is_empty() {
+                let _annotation = annotation.as_ref().map(|annotation| {
+                    Annotation::new(
+                        annotation,
+                        HSTRING::from(format!("opaque quads ({})", quads.len())),
+                    )
+                });
+                self.draw_opaque_quads(quads.clone())?;
             }
 
-            match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+            let mut quad_cursor = quads.start as u32;
+            for batch in segment.batches() {
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
+
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    self.set_viewport_depth_range(0.0, 1.0)?;
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale);
+                    self.set_viewport_depth_range(depth, depth)?;
                 }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
-                }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
-                // Native views are only composited on macOS.
-                PrimitiveBatch::NativeViews(_) => Ok(()),
-            }
-            .with_context(|| {
+
+                let result = match batch {
+                    PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range.start, range.len())
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_paths(tiles_start..path_tile_cursor)
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range.start, range.len())
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    }
+                    PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                    // Native views are only composited on macOS.
+                    PrimitiveBatch::NativeViews(_) => Ok(()),
+                };
+                result.with_context(|| {
                 format!(
                     "scene too large:\
                     {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
@@ -579,6 +601,7 @@ impl D3D11Renderer {
                     scene.surfaces.len(),
                 )
             })?;
+            }
         }
         self.discard_depth_buffer();
         Ok(())
@@ -686,7 +709,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quads: Range<usize>) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -695,7 +718,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quads,
         )
     }
 
@@ -1076,8 +1099,67 @@ impl DirectXResources {
             render_target_view,
             depth_stencil_texture,
             depth_stencil_view,
+            backdrop: None,
             viewport,
         })
+    }
+
+    /// Snapshot before starting the next segment. The view is valid until the
+    /// next capture or resize. Effects must unbind their SRVs after drawing.
+    fn capture_backdrop(
+        &mut self,
+        devices: &DirectXRendererDevices,
+    ) -> Result<&ID3D11ShaderResourceView> {
+        let target = self
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let depth = self
+            .depth_stencil_view
+            .as_ref()
+            .context("depth view missing")?;
+        if self.backdrop.is_none() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: The output descriptor is writable and the target is live.
+            unsafe { target.GetDesc(&mut desc) };
+            desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+            desc.MiscFlags = 0;
+            let mut texture = None;
+            // SAFETY: The descriptor matches the source dimensions and format.
+            // No initial data is read and the output slot is writable.
+            unsafe {
+                devices
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))?
+            };
+            let texture = texture.context("creating backdrop texture")?;
+            let mut view = None;
+            // SAFETY: The matching device owns a shader-readable texture with
+            // a typed color format, so the default view covers the whole texture.
+            unsafe {
+                devices
+                    .device
+                    .CreateShaderResourceView(&texture, None, Some(&mut view))?
+            };
+            self.backdrop = Some(BackdropTexture {
+                texture,
+                view: view.context("creating backdrop shader resource view")?,
+            });
+        }
+        let backdrop = self.backdrop.as_ref().context("backdrop missing")?;
+        let context = &devices.device_context;
+        // SAFETY: Both resources are separate, unmapped, and match in size and
+        // format. The immediate context orders the copy after all prior draws.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.CopyResource(&backdrop.texture, target);
+            context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+            context
+                .OMSetRenderTargets(Some(slice::from_ref(&self.render_target_view)), Some(depth));
+            // The previous batch may have collapsed the viewport depth range.
+            context.RSSetViewports(Some(slice::from_ref(&self.viewport)));
+        }
+        Ok(&backdrop.view)
     }
 
     #[inline]
@@ -1098,6 +1180,7 @@ impl DirectXResources {
         self.render_target_view = render_target_view;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
+        self.backdrop = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -1438,22 +1521,23 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
+    /// Draws this segment's quads, last first. The vertex shader drops all but opaque
     /// rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        quads: Range<usize>,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        let quad_count = quads.len() as u32;
+        quad_pipeline.ensure_range(quads.start as u32, quad_count)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, (quads.end - 1) as u32)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),

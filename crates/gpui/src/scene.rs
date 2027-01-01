@@ -17,7 +17,8 @@ use std::{
     time::Duration,
 };
 
-#[expect(missing_docs)]
+/// Order within a render-pass segment. Compare segments first when ordering
+/// primitives from different parts of a scene.
 pub type DrawOrder = u32;
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -76,9 +77,47 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// Work between two ordered segments. Recorded operations contain only the
+/// request, never a texture or frame index, so cached views sample fresh pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPassBoundary {
+    /// Make the accumulated color available as a full-size, read-only texture
+    /// before drawing the next segment, preserving the color unchanged.
+    /// Effect variants can process this input into the next target here.
+    /// The renderer may recycle the input after encoding the boundary.
+    Backdrop,
+}
+
+/// Absolute positions in the uploaded instance arrays. Draw orders and atlas
+/// sorting are local to each segment, while instance indices span the frame.
+#[derive(Clone, Copy, Default)]
+struct PrimitiveOffsets {
+    shadows: usize,
+    quads: usize,
+    paths: usize,
+    underlines: usize,
+    monochrome_sprites: usize,
+    subpixel_sprites: usize,
+    polychrome_sprites: usize,
+    surfaces: usize,
+    native_views: usize,
+}
+
+/// One pass of a finished scene, including any work before its opaque draws.
+pub struct SceneSegment<'a> {
+    scene: &'a Scene,
+    start: PrimitiveOffsets,
+    end: PrimitiveOffsets,
+    /// Only the first segment starts without a previous color texture.
+    pub boundary: Option<RenderPassBoundary>,
+    /// The last pass can draw directly into the presentation target.
+    pub is_last: bool,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
+    boundaries: Vec<(PrimitiveOffsets, RenderPassBoundary)>,
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
@@ -104,6 +143,7 @@ pub struct Scene {
 #[expect(missing_docs)]
 impl Scene {
     pub fn clear(&mut self) {
+        self.boundaries.clear();
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
         self.primitive_bounds.clear();
@@ -175,12 +215,46 @@ impl Scene {
     pub fn pop_layer(&mut self) {
         self.layer_stack.pop();
         if self.layer_stack.is_empty() {
-            let layer_primitives = std::mem::take(&mut self.layer_primitives);
-            while let Some(layer) = self.layers.pop_front() {
-                self.insert_layer(layer, &layer_primitives);
+            self.flush_layers();
+        }
+    }
+
+    fn flush_layers(&mut self) {
+        let layer_primitives = std::mem::take(&mut self.layer_primitives);
+        while let Some(layer) = self.layers.pop_front() {
+            self.insert_layer(layer, &layer_primitives);
+        }
+        self.layer_primitives = layer_primitives;
+        self.layer_primitives.clear();
+    }
+
+    /// Split even empty passes. A boundary takes precedence over layer sorting,
+    /// so close pending layers and resume only the ones still open.
+    pub fn insert_render_pass_boundary(&mut self, boundary: RenderPassBoundary) {
+        let depth = self.layer_stack.len();
+        if depth != 0 {
+            self.flush_layers();
+            self.layer_stack.clear();
+            for _ in 0..depth {
+                self.push_layer();
             }
-            self.layer_primitives = layer_primitives;
-            self.layer_primitives.clear();
+        }
+        self.sort_segment();
+        self.primitive_bounds.clear();
+        self.boundaries.push((self.offsets(), boundary));
+    }
+
+    fn offsets(&self) -> PrimitiveOffsets {
+        PrimitiveOffsets {
+            shadows: self.shadows.len(),
+            quads: self.quads.len(),
+            paths: self.paths.len(),
+            underlines: self.underlines.len(),
+            monochrome_sprites: self.monochrome_sprites.len(),
+            subpixel_sprites: self.subpixel_sprites.len(),
+            polychrome_sprites: self.polychrome_sprites.len(),
+            surfaces: self.surfaces.len(),
+            native_views: self.native_views.len(),
         }
     }
 
@@ -358,6 +432,10 @@ impl Scene {
                         operations = rest;
                     }
                 }
+                PaintOperation::RenderPassBoundary(boundary) => {
+                    self.insert_render_pass_boundary(*boundary);
+                    operations = rest;
+                }
                 PaintOperation::StartLayer => {
                     self.push_layer();
                     operations = rest;
@@ -386,25 +464,45 @@ impl Scene {
         }
     }
 
+    fn sort_segment(&mut self) {
+        let start = self
+            .boundaries
+            .last()
+            .map(|(offsets, _)| *offsets)
+            .unwrap_or_default();
+        let keys = &mut self.sort_keys;
+        sort_in_place(&mut self.shadows[start.shadows..], keys, |shadow| {
+            (shadow.order, 0)
+        });
+        sort_in_place(&mut self.quads[start.quads..], keys, |quad| (quad.order, 0));
+        self.paths[start.paths..].sort_by_key(|path| path.order);
+        sort_in_place(
+            &mut self.underlines[start.underlines..],
+            keys,
+            |underline| (underline.order, 0),
+        );
+        sort_in_place(
+            &mut self.monochrome_sprites[start.monochrome_sprites..],
+            keys,
+            |sprite| (sprite.order, sprite.tile.texture_id.index),
+        );
+        sort_in_place(
+            &mut self.subpixel_sprites[start.subpixel_sprites..],
+            keys,
+            |sprite| (sprite.order, sprite.tile.texture_id.index),
+        );
+        sort_in_place(
+            &mut self.polychrome_sprites[start.polychrome_sprites..],
+            keys,
+            |sprite| (sprite.order, sprite.tile.texture_id.index),
+        );
+        self.surfaces[start.surfaces..].sort_by_key(|surface| surface.order);
+        self.native_views[start.native_views..].sort_by_key(|native_view| native_view.order);
+    }
+
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
-        let keys = &mut self.sort_keys;
-        sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
-        self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        self.surfaces.sort_by_key(|surface| surface.order);
-        self.native_views
-            .sort_by_key(|native_view| native_view.order);
+        self.sort_segment();
         self.keep_first_painted_native_views();
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
@@ -434,10 +532,41 @@ impl Scene {
             return;
         }
         let first_painted = &self.native_view_paint_order;
-        self.native_views
-            .retain(|native_view| first_painted.contains(&(native_view.id, native_view.hitbox_id)));
+        // This is the only instance array compacted after closing segments.
+        let mut boundaries = self.boundaries.iter_mut().peekable();
+        let mut visited = 0;
+        let mut kept = 0;
+        self.native_views.retain(|native_view| {
+            let keep = first_painted.contains(&(native_view.id, native_view.hitbox_id));
+            visited += 1;
+            kept += usize::from(keep);
+            while let Some((offsets, _)) =
+                boundaries.next_if(|(end, _)| end.native_views <= visited)
+            {
+                offsets.native_views = offsets.native_views.min(kept);
+            }
+            keep
+        });
     }
 
+    /// Iterate passes in paint order. An ordinary frame has one segment and
+    /// needs no intermediate color target, even when it has no primitives.
+    pub fn segments(&self) -> impl ExactSizeIterator<Item = SceneSegment<'_>> {
+        (0..self.boundaries.len() + 1).map(|index| {
+            let previous = index.checked_sub(1).map(|i| self.boundaries[i]);
+            let next = self.boundaries.get(index);
+            SceneSegment {
+                scene: self,
+                start: previous.map(|(start, _)| start).unwrap_or_default(),
+                end: next.map(|(end, _)| *end).unwrap_or_else(|| self.offsets()),
+                boundary: previous.map(|(_, boundary)| boundary),
+                is_last: next.is_none(),
+            }
+        })
+    }
+
+    /// All batches in segment order, for consumers such as atlas preparation.
+    /// Renderers should use [`Self::segments`] to process boundaries as well.
     #[cfg_attr(
         all(
             any(target_os = "linux", target_os = "freebsd"),
@@ -446,25 +575,59 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        self.segments().flat_map(|segment| segment.batches())
+    }
+}
+
+impl<'a> SceneSegment<'a> {
+    /// The absolute range eligible for this segment's opaque prepass.
+    pub fn quads(&self) -> Range<usize> {
+        self.start.quads..self.end.quads
+    }
+
+    /// Batches index the original scene arrays, including after a boundary.
+    pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + use<'a> {
         BatchIterator {
-            shadows_start: 0,
-            shadows_iter: self.shadows.iter().peekable(),
-            quads_start: 0,
-            quads_iter: self.quads.iter().peekable(),
-            paths_start: 0,
-            paths_iter: self.paths.iter().peekable(),
-            underlines_start: 0,
-            underlines_iter: self.underlines.iter().peekable(),
-            monochrome_sprites_start: 0,
-            monochrome_sprites_iter: self.monochrome_sprites.iter().peekable(),
-            subpixel_sprites_start: 0,
-            subpixel_sprites_iter: self.subpixel_sprites.iter().peekable(),
-            polychrome_sprites_start: 0,
-            polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
-            surfaces_start: 0,
-            surfaces_iter: self.surfaces.iter().peekable(),
-            native_views_start: 0,
-            native_views_iter: self.native_views.iter().peekable(),
+            shadows_start: self.start.shadows,
+            shadows_iter: self.scene.shadows[self.start.shadows..self.end.shadows]
+                .iter()
+                .peekable(),
+            quads_start: self.start.quads,
+            quads_iter: self.scene.quads[self.start.quads..self.end.quads]
+                .iter()
+                .peekable(),
+            paths_start: self.start.paths,
+            paths_iter: self.scene.paths[self.start.paths..self.end.paths]
+                .iter()
+                .peekable(),
+            underlines_start: self.start.underlines,
+            underlines_iter: self.scene.underlines[self.start.underlines..self.end.underlines]
+                .iter()
+                .peekable(),
+            monochrome_sprites_start: self.start.monochrome_sprites,
+            monochrome_sprites_iter: self.scene.monochrome_sprites
+                [self.start.monochrome_sprites..self.end.monochrome_sprites]
+                .iter()
+                .peekable(),
+            subpixel_sprites_start: self.start.subpixel_sprites,
+            subpixel_sprites_iter: self.scene.subpixel_sprites
+                [self.start.subpixel_sprites..self.end.subpixel_sprites]
+                .iter()
+                .peekable(),
+            polychrome_sprites_start: self.start.polychrome_sprites,
+            polychrome_sprites_iter: self.scene.polychrome_sprites
+                [self.start.polychrome_sprites..self.end.polychrome_sprites]
+                .iter()
+                .peekable(),
+            surfaces_start: self.start.surfaces,
+            surfaces_iter: self.scene.surfaces[self.start.surfaces..self.end.surfaces]
+                .iter()
+                .peekable(),
+            native_views_start: self.start.native_views,
+            native_views_iter: self.scene.native_views
+                [self.start.native_views..self.end.native_views]
+                .iter()
+                .peekable(),
         }
     }
 }
@@ -575,6 +738,7 @@ pub(crate) struct FlatLayerHeader {
 
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C = ()> {
+    RenderPassBoundary(RenderPassBoundary),
     Primitive(Primitive),
     AnimatedSprite(MonochromeSprite, SpriteAnimation),
     StartLayer,
@@ -1391,6 +1555,88 @@ mod tests {
             content_mask: ContentMask { bounds: square(x) },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn render_pass_boundaries_split_nested_layers_and_preserve_empty_passes() {
+        let mut scene = Scene::default();
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.push_layer();
+        scene.insert_primitive(underline(0.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_primitive(quad(0.));
+        scene.pop_layer();
+        scene.insert_primitive(quad(100.));
+        scene.pop_layer();
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.finish();
+
+        let segments = scene.segments().collect::<Vec<_>>();
+        assert_eq!(segments.len(), 5);
+        assert_eq!(segments[0].boundary, None);
+        assert!(
+            segments[1..]
+                .iter()
+                .all(|segment| segment.boundary == Some(RenderPassBoundary::Backdrop))
+        );
+        assert_eq!(
+            segments.iter().map(SceneSegment::quads).collect::<Vec<_>>(),
+            [0..0, 0..1, 1..3, 3..3, 3..3]
+        );
+        assert_eq!(
+            segments[1]
+                .batches()
+                .map(|batch| batch.label())
+                .collect::<Vec<_>>(),
+            ["quads (1)", "underlines (1)"]
+        );
+        assert_eq!(scene.quads[1].bounds, square(100.));
+        assert_eq!(scene.quads[2].bounds, square(0.));
+        assert_eq!(scene.batches().count(), 3);
+
+        scene.clear();
+        scene.insert_primitive(quad(0.));
+        scene.finish();
+        assert_eq!(scene.segments().len(), 1);
+        assert_eq!(scene.segments().next().unwrap().quads(), 0..1);
+    }
+
+    #[test]
+    fn segment_sorting_and_native_view_compaction_keep_absolute_indices() {
+        let mut scene = Scene::default();
+        let view = |id, hitbox_id| PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(id),
+            hitbox_id,
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        };
+        let first = HitboxId::placeholder();
+        scene.insert_primitive(view(1, first));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(quad(20.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_primitive(view(1, first.next()));
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_primitive(quad(40.));
+        scene.insert_primitive(view(2, first.next().next()));
+        scene.finish();
+
+        // The overlapping quad moves behind the disjoint one within the first
+        // segment. The final disjoint quad cannot sort back into that segment.
+        assert_eq!(
+            scene.quads.iter().map(|q| q.bounds).collect::<Vec<_>>(),
+            [square(20.), square(0.), square(40.)]
+        );
+        let segments = scene.segments().collect::<Vec<_>>();
+        assert_eq!(segments[1].batches().count(), 0);
+        let mut last = segments[2].batches();
+        assert!(matches!(last.next(), Some(PrimitiveBatch::Quads(range)) if range == (2..3)));
+        assert!(matches!(last.next(), Some(PrimitiveBatch::NativeViews(range)) if range == (1..2)));
     }
 
     fn underline(x: f32) -> Underline {

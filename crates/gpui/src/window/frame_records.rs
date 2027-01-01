@@ -17,7 +17,7 @@ use super::{
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
 use crate::{Bounds, Pixels};
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    MonochromeSprite, NativeViewId, RenderPassBoundary, Scene, SharedString, WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
     scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
@@ -847,6 +847,19 @@ impl FrameRecords {
             .push(PaintOperation::EndLayer);
     }
 
+    pub(crate) fn insert_render_pass_boundary(&mut self, boundary: RenderPassBoundary) {
+        let current = self.current;
+        // FlatLayer replay skips the body after copying just its primitives.
+        if let Some((record_id, layer)) = self.open_layers.last_mut()
+            && *record_id == current
+        {
+            layer.invalidate();
+        }
+        self.records[current]
+            .paint_operations
+            .push(PaintOperation::RenderPassBoundary(boundary));
+    }
+
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let primitive = primitive.into();
         let clipped_bounds = primitive.clipped_bounds();
@@ -1447,6 +1460,53 @@ impl FrameRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_child_replays_a_boundary_inside_a_layer() {
+        use crate::{ContentMask, Quad, point, px, size};
+
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))).scale(1.);
+        let quad = Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            ..Default::default()
+        };
+        let mut records = FrameRecords::default();
+        let previous = records.begin_frame();
+        let parent = records.begin_prepaint();
+        let child = records.begin_prepaint();
+        records.end_record();
+        records.end_record();
+        records.begin_paint(parent);
+        records.push_layer();
+        records.insert_primitive(quad);
+        records.begin_paint(child);
+        records.push_layer();
+        records.insert_primitive(quad);
+        records.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        records.insert_primitive(quad);
+        records.pop_layer();
+        records.end_record();
+        records.insert_primitive(quad);
+        records.pop_layer();
+        records.end_record();
+        records.finish_frame(previous, &mut FreedRecords::default());
+
+        records.begin_frame();
+        records.reuse_prepaint(parent);
+        records.reuse_paint(parent);
+        let mut scene = Scene::default();
+        records.flatten_record(parent, &mut scene);
+        scene.finish();
+        assert_eq!(
+            scene.segments().map(|s| s.quads()).collect::<Vec<_>>(),
+            [0..2, 2..4]
+        );
+        assert_eq!(
+            scene.batches().map(|b| b.label()).collect::<Vec<_>>(),
+            ["quads (2)", "quads (2)"]
+        );
+    }
 
     #[test]
     fn rollback_preserves_reused_child_inside_newly_allocated_parent() {
