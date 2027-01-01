@@ -277,7 +277,7 @@ impl Interactivity {
                 move |event, phase, hitbox, window, cx| {
                     if phase == DispatchPhase::Capture
                         && !window.has_active_prompt()
-                        && !hitbox.contains(&window.mouse_position())
+                        && !hitbox.contains_visible(&window.mouse_position())
                     {
                         (listener)(event, window, cx)
                     }
@@ -2209,20 +2209,20 @@ impl Interactivity {
                                 && let Some(hitbox) = hitbox.as_ref()
                                 && let Some(element_state) = element_state.as_mut()
                             {
-                                element_state
-                                    .tooltip_source_bounds
-                                    .get_or_insert_with(Default::default)
-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+                                if let Some(source) = &element_state.tooltip_source {
+                                    *source.borrow_mut() = hitbox.clone();
+                                } else {
+                                    element_state.tooltip_source =
+                                        Some(Rc::new(RefCell::new(hitbox.clone())));
+                                }
                             }
 
                             let scroll_offset =
                                 self.clamp_scroll_position(bounds, content_size, &style, window);
                             let pushed_group =
                                 if let (Some(group), Some(hitbox)) = (&self.group, &hitbox) {
-                                    let contains_mouse = hitbox
-                                        .bounds
-                                        .intersect(&hitbox.content_mask.bounds)
-                                        .contains(&window.mouse_position());
+                                    let contains_mouse =
+                                        hitbox.contains_visible(&window.mouse_position());
                                     let depth = window.rendered_frame.records.depth() as u32;
                                     window.prepaint_group_hover.push((
                                         group.clone(),
@@ -2951,16 +2951,16 @@ impl Interactivity {
                 let build_tooltip = Rc::new(move |window: &mut Window, cx: &mut App| {
                     Some(((tooltip_builder.build)(window, cx), tooltip_is_hoverable))
                 });
-                // Use bounds instead of testing hitbox since this is called during prepaint. They
-                // are updated every prepaint, so the check follows the element when it moves.
+                // The frame's hit test isn't ready during prepaint. Check the latest
+                // geometry directly, including any rounded ancestors.
                 let check_is_hovered_during_prepaint = Rc::new({
                     let pending_mouse_down = pending_mouse_down.clone();
-                    let source_bounds = element_state.tooltip_source_bounds.clone();
+                    let source = element_state.tooltip_source.clone();
                     move |window: &Window| {
                         !window.last_input_was_keyboard()
                             && pending_mouse_down.borrow().is_none()
-                            && source_bounds.as_ref().is_some_and(|bounds| {
-                                bounds.get().contains(&window.mouse_position())
+                            && source.as_ref().is_some_and(|source| {
+                                source.borrow().contains_visible(&window.mouse_position())
                             })
                     }
                 });
@@ -3387,9 +3387,9 @@ pub struct InteractiveElementState {
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<PrecisePixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
-    /// The bounds of the element's hitbox in the latest prepaint, used to check whether a pending
+    /// The element's hitbox in the latest prepaint, used to check whether a pending
     /// or visible tooltip is still hovered after the element has moved.
-    tooltip_source_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+    tooltip_source: Option<Rc<RefCell<Hitbox>>>,
     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
 }
 
@@ -3469,10 +3469,7 @@ impl GroupHitboxes {
 
     fn push(name: SharedString, hitbox: &Hitbox, window: &Window, cx: &mut App) {
         let depth = window.rendered_frame.records.depth();
-        let contains_mouse = hitbox
-            .bounds
-            .intersect(&hitbox.content_mask.bounds)
-            .contains(&window.mouse_position());
+        let contains_mouse = hitbox.contains_visible(&window.mouse_position());
         cx.default_global::<Self>()
             .0
             .entry(name)

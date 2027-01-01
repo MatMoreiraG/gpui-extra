@@ -225,6 +225,7 @@ struct ItemLayout {
 /// Frame state used by the [List] element after layout.
 pub struct ListPrepaintState {
     hitbox: Hitbox,
+    content_mask: ContentMask<Pixels>,
     layout: ListLayout,
 }
 
@@ -1361,9 +1362,7 @@ impl StateInner {
                 let mut item_origin = bounds.origin + Point::new(padding.left, padding.top);
                 item_origin.y -= layout.scroll_top.offset_in_item;
                 for item in &mut layout.item_layouts {
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        item.element.prepaint_at(item_origin, window, cx);
-                    });
+                    item.element.prepaint_at(item_origin, window, cx);
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
                         && autoscroll
@@ -1624,27 +1623,36 @@ impl Element for List {
             state.measuring_behavior.reset();
         }
 
+        let content_mask = style
+            .overflow_mask(bounds, window.rem_size())
+            .unwrap_or_else(|| ContentMask::new(bounds));
         let mut autoscroll = true;
-        let layout = loop {
-            match state.prepaint_items(
-                bounds,
-                padding,
-                autoscroll,
-                &mut self.render_item,
-                window,
-                cx,
-            ) {
-                Ok(layout) => break layout,
-                Err(autoscroll_request) => {
-                    state.scroll_to(autoscroll_request);
-                    autoscroll = false;
+        let layout = window.with_content_mask(Some(content_mask.clone()), |window| {
+            loop {
+                match state.prepaint_items(
+                    bounds,
+                    padding,
+                    autoscroll,
+                    &mut self.render_item,
+                    window,
+                    cx,
+                ) {
+                    Ok(layout) => break layout,
+                    Err(autoscroll_request) => {
+                        state.scroll_to(autoscroll_request);
+                        autoscroll = false;
+                    }
                 }
             }
-        };
+        });
 
         state.last_layout_bounds = Some(bounds);
         state.last_padding = Some(padding);
-        ListPrepaintState { hitbox, layout }
+        ListPrepaintState {
+            hitbox,
+            content_mask,
+            layout,
+        }
     }
 
     fn paint(
@@ -1682,7 +1690,7 @@ impl Element for List {
             }
         });
 
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        window.with_content_mask(Some(prepaint.content_mask.clone()), |window| {
             for item in &mut prepaint.layout.item_layouts {
                 item.element.paint(window, cx);
             }

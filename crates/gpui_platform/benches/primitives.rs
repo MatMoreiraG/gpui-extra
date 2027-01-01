@@ -15,9 +15,10 @@ use std::{fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Edges, Hsla, IntoElement, PaintedPath,
-    ParentElement as _, Path, PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign,
-    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, div, fill, hsla, point,
+    BoxShadow, Context, Corners, DevicePixels, Edges, GpuContentMask, Hsla, IntoElement,
+    PaintedPath, ParentElement as _, Path, PathBuilder, Pixels, Render, Scene, SharedString,
+    Styled, TextAlign, TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, div,
+    fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -408,10 +409,8 @@ fn glyph_tile(index: usize) -> AtlasTile {
     }
 }
 
-fn scene_content_mask() -> ContentMask<Pixels> {
-    ContentMask {
-        bounds: Bounds::new(point(px(0.), px(0.)), size(px(1_024.), px(1_024.))),
-    }
+fn scene_content_mask() -> GpuContentMask {
+    GpuContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(1_024.), px(1_024.))).scale(1.))
 }
 
 fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
@@ -421,7 +420,7 @@ fn build_scene(scene: &mut Scene, rectangles: &[Rectangle]) {
 
 fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
     scene.clear();
-    let content_mask = scene_content_mask().scale(1.);
+    let content_mask = scene_content_mask();
     for (index, rectangle) in rectangles.iter().enumerate() {
         let bounds = rectangle.bounds.scale(1.);
         match &rectangle.kind {
@@ -523,7 +522,7 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
 // Like line painting, give each row a single layer. Keep glyphs on one atlas
 // texture so sorting doesn't obscure the cost of recording and replaying them.
 fn insert_lines(scene: &mut Scene, lines: usize) {
-    let content_mask = scene_content_mask().scale(1.);
+    let content_mask = scene_content_mask();
     for row in 0..lines {
         scene.push_layer();
         for column in 0..80 {

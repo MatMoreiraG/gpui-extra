@@ -564,9 +564,8 @@ mod tests {
     fn test_fully_clipped_images_skip_atlas_and_paint_recording(cx: &mut TestAppContext) {
         let (_, mut cx) = cx.add_window_view(|_, _| {
             PaintTestView(Rc::new(|window| {
-                let mask = ContentMask {
-                    bounds: Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))),
-                };
+                let mask =
+                    ContentMask::new(Bounds::new(point(px(0.), px(0.)), size(px(16.), px(16.))));
                 window.with_content_mask(Some(mask), |window| {
                     for (left, visible) in [(12., true), (16., false), (20., false)] {
                         let image = make_test_render_image(1, 8, 8);
@@ -1081,9 +1080,7 @@ mod tests {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        let mask = ContentMask {
-                            bounds: Bounds::new(bounds.top_right(), bounds.size),
-                        };
+                        let mask = ContentMask::new(Bounds::new(bounds.top_right(), bounds.size));
                         window.with_content_mask(clipped.then_some(mask), |window| {
                             window
                                 .paint_image(bounds, bounds, Corners::default(), image, 0, false)

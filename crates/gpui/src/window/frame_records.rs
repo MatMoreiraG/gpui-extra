@@ -123,6 +123,7 @@ pub(crate) struct FrameRecord {
     pub(crate) painted_hovers: Vec<PaintedHover>,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
+    pub(crate) rounded_clips: Vec<crate::RoundedClip<crate::ScaledPixels>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -524,6 +525,7 @@ impl FrameRecords {
         record.mouse_listeners.clear();
         record.painted_hovers.clear();
         record.paint_operations.clear();
+        record.rounded_clips.clear();
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -544,6 +546,7 @@ impl FrameRecords {
         record.mouse_listeners.clear();
         record.painted_hovers.clear();
         record.paint_operations.clear();
+        record.rounded_clips.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
@@ -1017,9 +1020,13 @@ impl FrameRecords {
         let Some(record) = self.records.get(id) else {
             return;
         };
-        scene.replay_operations(&record.paint_operations, &mut |scene, child| {
-            self.flatten_record(child, scene);
-        });
+        scene.replay_operations(
+            &record.paint_operations,
+            &record.rounded_clips,
+            &mut |scene, child| {
+                self.flatten_record(child, scene);
+            },
+        );
     }
 
     /// Visits every hitbox under `self.root` from last inserted (topmost) to first.
@@ -1463,12 +1470,12 @@ mod tests {
 
     #[test]
     fn cached_child_replays_a_boundary_inside_a_layer() {
-        use crate::{ContentMask, Quad, point, px, size};
+        use crate::{GpuContentMask, Quad, point, px, size};
 
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))).scale(1.);
         let quad = Quad {
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: GpuContentMask::new(bounds),
             ..Default::default()
         };
         let mut records = FrameRecords::default();

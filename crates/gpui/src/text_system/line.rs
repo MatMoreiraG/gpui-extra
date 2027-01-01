@@ -2229,7 +2229,7 @@ mod tests {
                 strikethrough: None,
             };
             let bounds = Bounds::new(point(px(0.), px(100.)), size(px(200.), px(30.)));
-            window.with_content_mask(Some(crate::ContentMask { bounds }), |window| {
+            window.with_content_mask(Some(crate::ContentMask::new(bounds)), |window| {
                 let mask = window.content_mask().bounds;
                 let last = height * (rows - 1);
                 let placed =

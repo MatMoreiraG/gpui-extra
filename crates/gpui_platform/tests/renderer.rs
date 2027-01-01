@@ -262,6 +262,58 @@ fn enlarged_images_filter_colors_in_proportion_to_alpha() -> Result<()> {
     Ok(())
 }
 
+/// An opaque child must leave the backdrop visible outside both clips, including
+/// at the antialiased edge where a depth write would hide the backdrop.
+#[test]
+fn nested_rounded_masks_preserve_the_backdrop() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 40., 32., gpui::blue()));
+    let mut child = solid_quad(0., 0., 40., 32., gpui::red());
+    let rounded = |x| {
+        ContentMask::rounded(
+            Bounds::new(
+                gpui::point(gpui::px(x), gpui::px(0.)),
+                gpui::size(gpui::px(32.), gpui::px(32.)),
+            ),
+            Corners::all(gpui::px(12.)),
+        )
+    };
+    child.content_mask = scene.scale_content_mask(&rounded(0.).intersect(&rounded(8.)), 1.);
+    scene.insert_primitive(child);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(40, 32))?;
+    assert_pixel(&image, 8, 0, BLUE);
+    assert_pixel(&image, 31, 0, BLUE);
+    assert_pixel(&image, 11, 3, [122, 0, 133, 255]);
+    assert_pixel(&image, 20, 16, RED);
+    Ok(())
+}
+
+/// The sprite fast path samples premultiplied pixels. Both their RGB and
+/// their alpha must fall off at a parent's rounded edge.
+#[test]
+fn rounded_mask_scales_premultiplied_sprite_coverage() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let atlas = renderer.sprite_atlas();
+    let tile = insert_image(&*atlas, 1, device_size(2, 2), &bgra(RED).repeat(4))?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(solid_quad(0., 0., 32., 32., gpui::blue()));
+    let mut image = sprite(tile, 32.);
+    let mask = ContentMask::rounded(
+        Bounds::new(Point::default(), gpui::size(gpui::px(16.), gpui::px(16.))),
+        Corners::all(gpui::px(6.)),
+    );
+    image.content_mask = scene.scale_content_mask(&mask, 2.);
+    scene.insert_primitive(image);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+    assert_pixel(&image, 0, 0, BLUE);
+    assert_pixel(&image, 3, 3, [122, 0, 133, 255]);
+    assert_pixel(&image, 16, 16, RED);
+    Ok(())
+}
+
 /// Opacity, rounded corners and grayscale scale a translucent image's color and alpha alike.
 #[test]
 fn translucent_images_blend_with_opacity_corners_and_grayscale() -> Result<()> {
@@ -358,7 +410,7 @@ fn monochrome_sprites_sample_only_inside_their_tile() -> Result<()> {
             animation: Default::default(),
             tile,
             bounds,
-            content_mask: ContentMask { bounds },
+            content_mask: gpui::GpuContentMask::new(bounds),
             color: gpui::red(),
             transformation: TransformationMatrix::unit(),
         });
@@ -512,7 +564,7 @@ fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {
         order: 0,
         border_style: BorderStyle::Solid,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: gpui::GpuContentMask::new(bounds),
         background: color.into(),
         border_color: color,
         corner_radii: Corners::default(),
@@ -536,7 +588,7 @@ fn sprite(tile: AtlasTile, side: f32) -> PolychromeSprite {
         grayscale: false.into(),
         opacity: 1.0,
         bounds,
-        content_mask: ContentMask { bounds },
+        content_mask: gpui::GpuContentMask::new(bounds),
         corner_radii: Corners::default(),
     }
 }

@@ -1,3 +1,15 @@
+@group(0) @binding(2) var t_clips: texture_2d<u32>;
+
+fn load_rounded_clip(index: u32) -> RoundedClip {
+    let width = textureDimensions(t_clips).x;
+    let offset = (globals.clip_base + index) * 2u;
+    let bounds = bitcast<vec4<f32>>(textureLoad(t_clips,
+        vec2<i32>(i32(offset % width), i32(offset / width)), 0));
+    let radii = bitcast<vec4<f32>>(textureLoad(t_clips,
+        vec2<i32>(i32((offset + 1u) % width), i32((offset + 1u) / width)), 0));
+    return RoundedClip(Bounds(bounds.xy, bounds.zw), vec4_to_corners(radii));
+}
+
 @group(1) @binding(0) var t_instances: texture_2d<u32>;
 
 // Each texel of `t_instances` packs four 32-bit words of instance data. Most
@@ -138,18 +150,34 @@ fn read_transformation(cursor: ptr<function, InstanceCursor>) -> TransformationM
 fn load_quad(instance_id: u32) -> Quad {
     // Keep this fixed-layout decoder explicit. Some WebGL shader compilers fail
     // to optimize the cursor's branches and dynamic vector indexing for quads.
-    let first_texel_index = instance_id * 10u;
+    // 42 words per quad. The first word can start halfway through a texel.
+    let first_texel_index = instance_id * 42u / 4u;
     let width = textureDimensions(t_instances).x;
-    let texel0 = fetch_instance_texel(first_texel_index, width);
-    let texel1 = fetch_instance_texel(first_texel_index + 1u, width);
-    let texel2 = fetch_instance_texel(first_texel_index + 2u, width);
-    let texel3 = fetch_instance_texel(first_texel_index + 3u, width);
-    let texel4 = fetch_instance_texel(first_texel_index + 4u, width);
-    let texel5 = fetch_instance_texel(first_texel_index + 5u, width);
-    let texel6 = fetch_instance_texel(first_texel_index + 6u, width);
-    let texel7 = fetch_instance_texel(first_texel_index + 7u, width);
-    let texel8 = fetch_instance_texel(first_texel_index + 8u, width);
-    let texel9 = fetch_instance_texel(first_texel_index + 9u, width);
+    let raw0 = fetch_instance_texel(first_texel_index + 0u, width);
+    let raw1 = fetch_instance_texel(first_texel_index + 1u, width);
+    let raw2 = fetch_instance_texel(first_texel_index + 2u, width);
+    let raw3 = fetch_instance_texel(first_texel_index + 3u, width);
+    let raw4 = fetch_instance_texel(first_texel_index + 4u, width);
+    let raw5 = fetch_instance_texel(first_texel_index + 5u, width);
+    let raw6 = fetch_instance_texel(first_texel_index + 6u, width);
+    let raw7 = fetch_instance_texel(first_texel_index + 7u, width);
+    let raw8 = fetch_instance_texel(first_texel_index + 8u, width);
+    let raw9 = fetch_instance_texel(first_texel_index + 9u, width);
+    let raw10 = fetch_instance_texel(first_texel_index + 10u, width);
+
+    // Align each group of four words to the record start.
+    let odd = (instance_id & 1u) != 0u;
+    let texel0 = select(raw0, vec4<u32>(raw0.zw, raw1.xy), odd);
+    let texel1 = select(raw1, vec4<u32>(raw1.zw, raw2.xy), odd);
+    let texel2 = select(raw2, vec4<u32>(raw2.zw, raw3.xy), odd);
+    let texel3 = select(raw3, vec4<u32>(raw3.zw, raw4.xy), odd);
+    let texel4 = select(raw4, vec4<u32>(raw4.zw, raw5.xy), odd);
+    let texel5 = select(raw5, vec4<u32>(raw5.zw, raw6.xy), odd);
+    let texel6 = select(raw6, vec4<u32>(raw6.zw, raw7.xy), odd);
+    let texel7 = select(raw7, vec4<u32>(raw7.zw, raw8.xy), odd);
+    let texel8 = select(raw8, vec4<u32>(raw8.zw, raw9.xy), odd);
+    let texel9 = select(raw9, vec4<u32>(raw9.zw, raw10.xy), odd);
+    let last = select(raw10.xy, raw10.zw, odd);
 
     let values0 = bitcast<vec4<f32>>(texel0);
     let values1 = bitcast<vec4<f32>>(texel1);
@@ -167,37 +195,33 @@ fn load_quad(instance_id: u32) -> Quad {
         texel0.y,
         Bounds(values0.zw, values1.xy),
         Bounds(values1.zw, values2.xy),
+        texel2.zw,
         Background(
-            texel2.z,
-            texel2.w,
-            Hsla(values3.x, values3.y, values3.z, values3.w),
-            values4.x,
+            texel3.x,
+            texel3.y,
+            Hsla(values3.z, values3.w, values4.x, values4.y),
+            values4.z,
             array<LinearColorStop, 2>(
-                LinearColorStop(
-                    Hsla(values4.y, values4.z, values4.w, values5.x),
-                    values5.y,
-                ),
-                LinearColorStop(
-                    Hsla(values5.z, values5.w, values6.x, values6.y),
-                    values6.z,
-                ),
+                LinearColorStop(Hsla(values4.w, values5.x, values5.y, values5.z), values5.w),
+                LinearColorStop(Hsla(values6.x, values6.y, values6.z, values6.w), values7.x),
             ),
-            texel6.w,
+            texel7.y,
         ),
-        Hsla(values7.x, values7.y, values7.z, values7.w),
-        Corners(values8.x, values8.y, values8.z, values8.w),
-        Edges(values9.x, values9.y, values9.z, values9.w),
+        Hsla(values7.z, values7.w, values8.x, values8.y),
+        Corners(values8.z, values8.w, values9.x, values9.y),
+        Edges(values9.z, values9.w, bitcast<f32>(last.x), bitcast<f32>(last.y)),
     );
 }
 
 fn load_shadow(instance_id: u32) -> Shadow {
-    var cursor = instance_cursor(instance_id * 28u);
+    var cursor = instance_cursor(instance_id * 30u);
     return Shadow(
         read_word(&cursor),
         read_f32(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
         read_bounds(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
         read_hsla(&cursor),
         read_bounds(&cursor),
         read_corners(&cursor),
@@ -235,10 +259,11 @@ fn load_path_curve(index: u32) -> PathCurve {
 }
 
 fn load_path_paint(index: u32) -> PathPaint {
-    var cursor = instance_cursor((globals.path_paint_base + index) * 28u);
+    var cursor = instance_cursor((globals.path_paint_base + index) * 30u);
     return PathPaint(
         read_bounds(&cursor),
         read_bounds(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
         read_background(&cursor),
         read_word(&cursor),
         read_word(&cursor),
@@ -246,12 +271,13 @@ fn load_path_paint(index: u32) -> PathPaint {
 }
 
 fn load_underline(instance_id: u32) -> Underline {
-    var cursor = instance_cursor(instance_id * 16u);
+    var cursor = instance_cursor(instance_id * 18u);
     return Underline(
         read_word(&cursor),
         read_f32(&cursor),
         read_bounds(&cursor),
         read_bounds(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
         read_hsla(&cursor),
         read_f32(&cursor),
         read_word(&cursor),
@@ -259,20 +285,21 @@ fn load_underline(instance_id: u32) -> Underline {
 }
 
 fn load_mono_sprite(instance_id: u32) -> MonochromeSprite {
-    var cursor = instance_cursor(instance_id * 28u);
+    var cursor = instance_cursor(instance_id * 30u);
     return MonochromeSprite(
         read_word(&cursor),
         read_word(&cursor),
         read_atlas_tile(&cursor),
         read_bounds(&cursor),
         read_bounds(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
         read_hsla(&cursor),
         read_transformation(&cursor),
     );
 }
 
 fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
-    var cursor = instance_cursor(instance_id * 24u);
+    var cursor = instance_cursor(instance_id * 26u);
     return PolychromeSprite(
         read_word(&cursor),
         read_word(&cursor),
@@ -281,6 +308,7 @@ fn load_poly_sprite(instance_id: u32) -> PolychromeSprite {
         read_f32(&cursor),
         read_bounds(&cursor),
         read_bounds(&cursor),
+        vec2<u32>(read_word(&cursor), read_word(&cursor)),
         read_corners(&cursor),
     );
 }

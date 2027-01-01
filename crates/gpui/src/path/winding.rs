@@ -707,7 +707,8 @@ fn monotone_quadratic_root(a: f32, b: f32, c: f32, direction: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::{
-        ContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px, size,
+        GpuContentMask, PaintedPath, Path, PathBuilder, Pixels, Scene, black, path::Outline, px,
+        size,
     };
     use gpui_util::collections::FxHashMap;
 
@@ -735,7 +736,7 @@ mod tests {
         scene.insert_primitive(PaintedPath::new(
             path,
             1.5,
-            ContentMask { bounds: mask },
+            GpuContentMask::new(mask.scale(1.5)),
             black().into(),
         ));
         scene.finish();
