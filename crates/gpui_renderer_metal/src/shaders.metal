@@ -5,6 +5,17 @@ using namespace metal;
 
 constant uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
+// Copy the accumulated color exactly, including premultiplied alpha.
+vertex float4 backdrop_vertex(uint vertex_id [[vertex_id]]) {
+  float2 corner = float2((vertex_id << 1u) & 2u, vertex_id & 2u);
+  return float4(corner * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+
+fragment float4 backdrop_fragment(float4 position [[position]],
+                                  texture2d<float, access::read> source [[texture(0)]]) {
+  return source.read(uint2(position.xy));
+}
+
 float4 hsla_to_rgba(Hsla hsla);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);

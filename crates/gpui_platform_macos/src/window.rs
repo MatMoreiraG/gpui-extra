@@ -2955,7 +2955,10 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
-            CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
+            // AppKit has no public four-way move cursor.
+            CursorStyle::OpenHand | CursorStyle::Move => {
+                msg_send![class!(NSCursor), openHandCursor]
+            }
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
             CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
@@ -2963,6 +2966,19 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ResizeRow => msg_send![class!(NSCursor), resizeUpDownCursor],
             CursorStyle::ResizeUp => msg_send![class!(NSCursor), resizeUpCursor],
             CursorStyle::ResizeDown => msg_send![class!(NSCursor), resizeDownCursor],
+
+            // The private help cursor may be unavailable on some AppKit versions.
+            CursorStyle::Help => {
+                let responds: Bool =
+                    msg_send![class!(NSCursor), respondsToSelector: sel!(_helpCursor)];
+                if responds.as_bool() {
+                    let cursor: *mut AnyObject = msg_send![class!(NSCursor), _helpCursor];
+                    if !cursor.is_null() {
+                        return cursor;
+                    }
+                }
+                msg_send![class!(NSCursor), arrowCursor]
+            }
 
             // Undocumented, private class methods:
             // https://stackoverflow.com/questions/27242353/cocoa-predefined-resize-mouse-cursor

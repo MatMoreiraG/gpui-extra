@@ -1451,6 +1451,9 @@ pub(super) fn cursor_style_to_icon_names(style: CursorStyle) -> &'static [&'stat
         CursorStyle::DragLink => &["alias"],
         CursorStyle::DragCopy => &["copy"],
         CursorStyle::ContextualMenu => &["context-menu"],
+        CursorStyle::Help => &["help", "question_arrow"],
+        // Adwaita aliases "move" to the default arrow and "fleur" to the four-way cursor.
+        CursorStyle::Move => &["fleur", "move", "size_all"],
     }
 }
 

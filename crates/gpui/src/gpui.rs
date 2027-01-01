@@ -299,8 +299,8 @@ pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
     BorderStyle, ContentMask, DrawOrder, GpuContentMask, HitboxId, MonochromeSprite, NativeViewId,
     PaddedBool32, PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite,
-    Primitive, PrimitiveBatch, Quad, RoundedClip, Scene, Shadow, SpriteAnimationId, SubpixelSprite,
-    Underline, quad_depth, quad_depth_scale,
+    Primitive, PrimitiveBatch, Quad, RenderPassBoundary, RoundedClip, Scene, SceneSegment, Shadow,
+    SpriteAnimationId, SubpixelSprite, Underline, quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{
