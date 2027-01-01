@@ -124,6 +124,7 @@ pub(crate) struct FrameRecord {
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
     pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
     pub(crate) rounded_clips: Vec<crate::RoundedClip<crate::ScaledPixels>>,
+    pub(crate) gradient_stops: Vec<crate::GradientStop>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -526,6 +527,7 @@ impl FrameRecords {
         record.painted_hovers.clear();
         record.paint_operations.clear();
         record.rounded_clips.clear();
+        record.gradient_stops.clear();
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -547,6 +549,7 @@ impl FrameRecords {
         record.painted_hovers.clear();
         record.paint_operations.clear();
         record.rounded_clips.clear();
+        record.gradient_stops.clear();
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
@@ -1023,6 +1026,7 @@ impl FrameRecords {
         scene.replay_operations(
             &record.paint_operations,
             &record.rounded_clips,
+            &record.gradient_stops,
             &mut |scene, child| {
                 self.flatten_record(child, scene);
             },

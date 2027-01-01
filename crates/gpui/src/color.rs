@@ -1,4 +1,4 @@
-use crate::{Point, Size};
+use crate::{Bounds, Point, Size};
 use anyhow::{Context as _, bail};
 use gpui_util::canonical_float_bits;
 use schemars::{JsonSchema, json_schema};
@@ -759,6 +759,10 @@ pub(crate) enum BackgroundTag {
     PatternSlash = 2,
     Checkerboard = 3,
     RadialGradient = 4,
+    /// A [`MultiStopGradient`] along a line.
+    MultiStopLinearGradient = 5,
+    /// A [`MultiStopGradient`] from the center of an ellipse.
+    MultiStopRadialGradient = 6,
 }
 
 /// A color space for color interpolation.
@@ -793,12 +797,15 @@ pub struct Background {
     pub(crate) tag: BackgroundTag,
     pub(crate) color_space: ColorSpace,
     /// The color of a solid fill or a pattern. A radial gradient has none and keeps its
-    /// [`RadialEllipse`] here instead.
+    /// [`RadialEllipse`] here instead, and a multi-stop linear gradient keeps the box
+    /// that its line spans.
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// Where the scene keeps a multi-stop gradient's stops beyond the second: one more
+    /// than the index of the first of them in [`crate::Scene::gradient_stops`], or zero
+    /// if there are none. Only set in the background of a scene's primitive.
+    pub(crate) gradient_stops: u32,
 }
 
 impl std::fmt::Debug for Background {
@@ -827,7 +834,49 @@ impl std::fmt::Debug for Background {
                 self.colors[0],
                 self.colors[1]
             ),
+            BackgroundTag::MultiStopLinearGradient => write!(
+                f,
+                "MultiStopLinearGradient({}, {:?}, {:?}, {:?})",
+                self.gradient_angle_or_pattern_height,
+                bounds_from_solid(self.solid),
+                self.colors[0],
+                self.colors[1]
+            ),
+            BackgroundTag::MultiStopRadialGradient => write!(
+                f,
+                "MultiStopRadialGradient({:?}, {:?}, {:?})",
+                RadialEllipse::from_solid(self.solid),
+                self.colors[0],
+                self.colors[1]
+            ),
         }
+    }
+}
+
+/// Stores a multi-stop linear gradient's box in the four floats of [`Background::solid`].
+/// Shaders read the origin from `solid.h` and `solid.s`, and the size from `solid.l` and
+/// `solid.a`.
+fn bounds_into_solid(bounds: Bounds<f32>) -> Hsla {
+    let Bounds {
+        origin: Point { x, y },
+        size: Size { width, height },
+    } = bounds;
+    Hsla {
+        h: x,
+        s: y,
+        l: width,
+        a: height,
+    }
+}
+
+fn bounds_from_solid(solid: Hsla) -> Bounds<f32> {
+    let Hsla { h, s, l, a } = solid;
+    Bounds {
+        origin: Point { x: h, y: s },
+        size: Size {
+            width: l,
+            height: a,
+        },
     }
 }
 
@@ -872,7 +921,8 @@ impl RadialEllipse {
 
 /// A background color, which can be either a solid color, a gradient or a pattern.
 // The serialized form of `Background`. It names a radial gradient's ellipse, which
-// would not survive being written as the color whose floats it occupies.
+// would not survive being written as the color whose floats it occupies. The box of a
+// multi-stop linear gradient is four such floats too, and is written the same way.
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(rename = "Background")]
 struct SerializedBackground {
@@ -894,10 +944,12 @@ impl From<Background> for SerializedBackground {
             solid,
             gradient_angle_or_pattern_height,
             colors,
-            pad,
+            gradient_stops,
         } = background;
         let (solid, ellipse) = match tag {
-            BackgroundTag::RadialGradient => {
+            BackgroundTag::RadialGradient
+            | BackgroundTag::MultiStopLinearGradient
+            | BackgroundTag::MultiStopRadialGradient => {
                 (Hsla::default(), Some(RadialEllipse::from_solid(solid)))
             }
             BackgroundTag::Solid
@@ -911,7 +963,7 @@ impl From<Background> for SerializedBackground {
             solid,
             gradient_angle_or_pattern_height,
             colors,
-            pad,
+            pad: gradient_stops,
             ellipse,
         }
     }
@@ -929,7 +981,9 @@ impl From<SerializedBackground> for Background {
             ellipse,
         } = serialized;
         let solid = match tag {
-            BackgroundTag::RadialGradient => ellipse.unwrap_or_default().into_solid(),
+            BackgroundTag::RadialGradient
+            | BackgroundTag::MultiStopLinearGradient
+            | BackgroundTag::MultiStopRadialGradient => ellipse.unwrap_or_default().into_solid(),
             BackgroundTag::Solid
             | BackgroundTag::LinearGradient
             | BackgroundTag::PatternSlash
@@ -941,7 +995,7 @@ impl From<SerializedBackground> for Background {
             solid,
             gradient_angle_or_pattern_height,
             colors,
-            pad,
+            gradient_stops: pad,
         }
     }
 }
@@ -954,7 +1008,7 @@ impl PartialEq for Background {
             solid,
             gradient_angle_or_pattern_height,
             colors,
-            pad,
+            gradient_stops,
         } = self;
         *tag == other.tag
             && *color_space == other.color_space
@@ -962,7 +1016,7 @@ impl PartialEq for Background {
             && canonical_float_bits(*gradient_angle_or_pattern_height)
                 == canonical_float_bits(other.gradient_angle_or_pattern_height)
             && *colors == other.colors
-            && *pad == other.pad
+            && *gradient_stops == other.gradient_stops
     }
 }
 
@@ -975,7 +1029,7 @@ impl Default for Background {
             color_space: ColorSpace::default(),
             gradient_angle_or_pattern_height: 0.0,
             colors: [LinearColorStop::default(), LinearColorStop::default()],
-            pad: 0,
+            gradient_stops: 0,
         }
     }
 }
@@ -1069,6 +1123,107 @@ pub fn radial_gradient(
     }
 }
 
+/// A linear or radial gradient background with two or more color stops, made by
+/// [`multi_stop_linear_gradient`] or [`multi_stop_radial_gradient`].
+///
+/// Use it as an element's background, or paint it with
+/// [`crate::Window::paint_multi_stop_gradient`]. Colors interpolate between neighboring
+/// stops and extend unchanged before the first and after the last. A stop positioned
+/// before the one that precedes it moves up to it, and two stops at one position make
+/// the color switch there.
+///
+/// [`linear_gradient`] and [`radial_gradient`] are cheaper to paint, so prefer them for
+/// two stops that need nothing else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MultiStopGradient {
+    /// The geometry, color space and first two stops, as a scene's primitive has them.
+    pub(crate) background: Background,
+    pub(crate) more_stops: Vec<LinearColorStop>,
+}
+
+impl MultiStopGradient {
+    /// Use specified color space for color interpolation.
+    pub fn color_space(mut self, color_space: ColorSpace) -> Self {
+        self.background = self.background.color_space(color_space);
+        self
+    }
+
+    /// Returns whether every stop is transparent.
+    pub fn is_transparent(&self) -> bool {
+        self.background
+            .colors
+            .iter()
+            .chain(&self.more_stops)
+            .all(|stop| stop.color.is_transparent())
+    }
+
+    /// The color of the first stop.
+    pub(crate) fn first_color(&self) -> Hsla {
+        let [first, _] = self.background.colors;
+        first.color
+    }
+}
+
+/// Creates a linear gradient background with two or more color stops.
+///
+/// The `angle` is in degrees, measured clockwise from up, as in [`linear_gradient`].
+/// `bounds` is the box that the gradient line spans, as fractions of the box being
+/// filled: its origin is measured from the top left corner, and its size is a fraction
+/// of the width and height. Stop positions `0.` and `1.` are the ends of the gradient
+/// line, which spans the projection of `bounds` onto that line. An origin of
+/// `point(0., 0.)` with a size of `size(1., 1.)` places stops as [`linear_gradient`]
+/// does. If the size projects to nothing, the whole box takes the first stop's color.
+///
+/// The gradient goes through `first_stops` and then `more_stops`, which can be empty.
+pub fn multi_stop_linear_gradient(
+    angle: f32,
+    bounds: Bounds<f32>,
+    first_stops: [LinearColorStop; 2],
+    more_stops: impl IntoIterator<Item = LinearColorStop>,
+) -> MultiStopGradient {
+    MultiStopGradient {
+        background: Background {
+            tag: BackgroundTag::MultiStopLinearGradient,
+            solid: bounds_into_solid(bounds),
+            gradient_angle_or_pattern_height: angle,
+            colors: first_stops,
+            ..Default::default()
+        },
+        more_stops: more_stops.into_iter().collect(),
+    }
+}
+
+/// Creates a radial gradient background with an elliptical shape and two or more color
+/// stops.
+///
+/// `center` and `radii` are fractions of the box being filled, as in
+/// [`radial_gradient`]. Stop position `0.` is the center and `1.` is the ellipse. If
+/// either radius is not positive, the whole box takes the last stop's color.
+///
+/// The gradient goes through `first_stops` and then `more_stops`, which can be empty.
+pub fn multi_stop_radial_gradient(
+    center: Point<f32>,
+    radii: Size<f32>,
+    first_stops: [LinearColorStop; 2],
+    more_stops: impl IntoIterator<Item = LinearColorStop>,
+) -> MultiStopGradient {
+    let ellipse = RadialEllipse {
+        center_x: center.x,
+        center_y: center.y,
+        radius_x: radii.width,
+        radius_y: radii.height,
+    };
+    MultiStopGradient {
+        background: Background {
+            tag: BackgroundTag::MultiStopRadialGradient,
+            solid: ellipse.into_solid(),
+            colors: first_stops,
+            ..Default::default()
+        },
+        more_stops: more_stops.into_iter().collect(),
+    }
+}
+
 /// A color stop in a linear or radial gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
@@ -1131,8 +1286,10 @@ impl Background {
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
         match background.tag {
-            // `solid` holds the ellipse, not a color.
-            BackgroundTag::RadialGradient => {}
+            // `solid` holds the ellipse or the box, not a color.
+            BackgroundTag::RadialGradient
+            | BackgroundTag::MultiStopLinearGradient
+            | BackgroundTag::MultiStopRadialGradient => {}
             BackgroundTag::Solid
             | BackgroundTag::LinearGradient
             | BackgroundTag::PatternSlash
@@ -1153,6 +1310,10 @@ impl Background {
             BackgroundTag::Solid => self.solid.is_transparent(),
             BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => {
                 self.colors.iter().all(|c| c.color.is_transparent())
+            }
+            // Stops kept by a scene aren't visible from here, so assume they show.
+            BackgroundTag::MultiStopLinearGradient | BackgroundTag::MultiStopRadialGradient => {
+                self.gradient_stops == 0 && self.colors.iter().all(|c| c.color.is_transparent())
             }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
@@ -1337,6 +1498,40 @@ mod tests {
 
         let solid = serde_json::to_value(solid_background(rgba(0xff0000ff))).unwrap();
         assert_eq!(solid.get("ellipse"), None);
+    }
+
+    #[test]
+    fn test_multi_stop_gradient() {
+        let stop = |alpha, percentage| linear_color_stop(hsla(0., 1., 0.5, alpha), percentage);
+        let bounds = Bounds {
+            origin: crate::point(-0.25, 0.5),
+            size: crate::size(2.0, 0.5),
+        };
+        let linear =
+            multi_stop_linear_gradient(45.0, bounds, [stop(0., 0.), stop(0., 0.5)], [stop(1., 1.)]);
+        // A stop beyond the second counts, though the first two are transparent.
+        assert!(!linear.is_transparent());
+        assert!(
+            multi_stop_linear_gradient(45.0, bounds, [stop(0., 0.), stop(0., 0.5)], [])
+                .is_transparent()
+        );
+        assert_eq!(bounds_from_solid(linear.background.solid), bounds);
+        // Opacity fades colors and leaves the box.
+        assert_eq!(linear.background.opacity(0.5).solid, linear.background.solid);
+        assert_eq!(linear.background.as_solid(), None);
+
+        let radial = multi_stop_radial_gradient(
+            crate::point(-0.25, 1.5),
+            crate::size(0.75, 2.0),
+            [stop(1., 0.), stop(1., 0.5)],
+            [stop(1., 1.)],
+        )
+        .color_space(ColorSpace::Oklab);
+        for gradient in [linear, radial] {
+            let value = serde_json::to_value(&gradient).unwrap();
+            let restored: MultiStopGradient = serde_json::from_value(value).unwrap();
+            assert_eq!(restored, gradient);
+        }
     }
 
     #[test]

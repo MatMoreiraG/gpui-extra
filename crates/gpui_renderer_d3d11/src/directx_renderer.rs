@@ -283,6 +283,7 @@ struct DirectXRenderPipelines {
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
     rounded_clips: StructuredBuffer<gpui::RoundedClip<gpui::ScaledPixels>>,
+    gradient_stops: StructuredBuffer<gpui::GradientStop>,
     underline_pipeline: PipelineState<Underline>,
     point_pipeline: PipelineState<PointInstance>,
     mono_sprites: PipelineState<MonochromeSprite>,
@@ -967,6 +968,21 @@ impl D3D11Renderer {
             }
         }
 
+        if !scene.gradient_stops.is_empty() {
+            self.pipelines.gradient_stops.write(
+                &devices.device,
+                &devices.device_context,
+                &scene.gradient_stops,
+            )?;
+            // SAFETY: t7 is the read-only gradient stop array of the quad pixel shader.
+            unsafe {
+                devices.device_context.PSSetShaderResources(
+                    7,
+                    Some(slice::from_ref(&self.pipelines.gradient_stops.view)),
+                );
+            }
+        }
+
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
@@ -1583,6 +1599,7 @@ impl DirectXRenderPipelines {
             path_curves,
             path_paints,
             rounded_clips: StructuredBuffer::new(device, "rounded_clips", 16)?,
+            gradient_stops: StructuredBuffer::new(device, "gradient_stops", 16)?,
             underline_pipeline,
             point_pipeline,
             mono_sprites,

@@ -30,6 +30,10 @@ fn load_quad_solid(instance_id: u32) -> Hsla {
     return b_quads[instance_id].background.solid;
 }
 
+fn load_quad_gradient_stops(instance_id: u32) -> u32 {
+    return b_quads[instance_id].background.gradient_stops;
+}
+
 fn load_shadow(instance_id: u32) -> Shadow {
     return b_shadows[instance_id];
 }

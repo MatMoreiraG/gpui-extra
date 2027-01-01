@@ -85,6 +85,11 @@ struct GlobalParams {
     quad_count: u32,
     premultiplied_alpha: u32,
     clip_base: u32,
+    // Where this frame's gradient stops start, counted in rounded clips.
+    gradient_stop_base: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 struct GammaParams {
@@ -167,16 +172,20 @@ struct Background {
     // 2u is PatternSlash
     // 3u is Checkerboard
     // 4u is RadialGradient
+    // 5u is MultiStopLinearGradient
+    // 6u is MultiStopRadialGradient
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
     color_space: u32,
     // A radial gradient keeps its ellipse here, as fractions of the bounds:
-    // the center in (h, s) and the radii in (l, a).
+    // the center in (h, s) and the radii in (l, a). A multi-stop linear gradient
+    // keeps the box its line spans: the origin in (h, s) and the size in (l, a).
     solid: Hsla,
     gradient_angle_or_pattern_height: f32,
     colors: array<LinearColorStop, 2>,
-    pad: u32,
+    // One more than the index of a multi-stop gradient's third stop, or 0u.
+    gradient_stops: u32,
 }
 
 struct AtlasTextureId {
@@ -431,7 +440,7 @@ fn prepare_background(background: Background) -> PreparedBackground {
     result.tag = background.tag;
     result.color1 = vec4<f32>(0.0);
 
-    if (background.tag == 1u || background.tag == 4u) {
+    if (background.tag == 1u || background.tag >= 4u) {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
         // Converting the endpoints to Oklab once avoids converting at every
         // stop evaluation.
@@ -485,6 +494,69 @@ fn finish_gradient(prepared: PreparedBackground, color_space: u32, t: f32,
     return vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
 }
 
+struct GradientStop {
+    color: Hsla,
+    position: f32,
+    // How many stops of the same gradient follow this one.
+    following: u32,
+}
+
+// Stops follow the rounded clips in their buffer, in records of the same size, so
+// that the path pipeline stays within four storage buffers.
+fn load_gradient_stop(index: u32) -> GradientStop {
+    let record = load_rounded_clip(globals.gradient_stop_base + index);
+    let color = Hsla(record.bounds.origin.x, record.bounds.origin.y,
+        record.bounds.size.x, record.bounds.size.y);
+    return GradientStop(color, record.radii.top_left, u32(record.radii.top_right));
+}
+
+fn prepare_stop_color(color: Hsla, color_space: u32) -> vec4<f32> {
+    let rgba = hsla_to_rgba(color);
+    if (color_space == 1u) {
+        return linear_srgb_to_oklab(srgba_to_linear(rgba));
+    }
+    return rgba;
+}
+
+// The color of a multi-stop gradient at `progress` along it. The first two stops are
+// in the instance, and the rest are loaded up to the one that ends the segment
+// holding `progress`.
+fn multi_stop_color(prepared: PreparedBackground, background: Background, progress: f32,
+    position: vec2<f32>) -> vec4<f32> {
+    var start = background.colors[0].percentage;
+    var end = max(background.colors[1].percentage, start);
+    var segment = prepared;
+    if (progress >= end && background.gradient_stops != 0u) {
+        var index = background.gradient_stops - 1u;
+        var stop = load_gradient_stop(index);
+        var previous = stop.color;
+        var passed = false;
+        start = end;
+        end = max(stop.position, start);
+        while (progress >= end && stop.following != 0u) {
+            previous = stop.color;
+            passed = true;
+            index++;
+            stop = load_gradient_stop(index);
+            start = end;
+            end = max(stop.position, start);
+        }
+        if (passed) {
+            segment.color0 = prepare_stop_color(previous, background.color_space);
+        } else {
+            segment.color0 = prepared.color1;
+        }
+        segment.color1 = prepare_stop_color(stop.color, background.color_space);
+    }
+    var t: f32;
+    if (end > start) {
+        t = saturate((progress - start) / (end - start));
+    } else {
+        t = step(start, progress);
+    }
+    return finish_gradient(segment, background.color_space, t, position);
+}
+
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
     var color = prepared.color0;
@@ -517,6 +589,31 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
                 progress = length((position - center) / radii);
             }
             color = gradient_color(prepared, background, progress, position);
+        }
+        case 5u: {
+            // A linear gradient whose line spans a box given as fractions of the bounds.
+            let radians = (background.gradient_angle_or_pattern_height % 360.0 - 90.0)
+                * (M_PI_F / 180.0);
+            let direction = vec2<f32>(cos(radians), sin(radians));
+            let origin = bounds.origin + vec2<f32>(background.solid.h, background.solid.s) * bounds.size;
+            let size = vec2<f32>(background.solid.l, background.solid.a) * bounds.size;
+            let extent = dot(abs(direction), size);
+            // Without a line, every pixel is before it.
+            var progress = -1e30;
+            if (extent > 0.0) {
+                progress = 0.5 + dot(position - (origin + size * 0.5), direction) / extent;
+            }
+            color = multi_stop_color(prepared, background, progress, position);
+        }
+        case 6u: {
+            // multi-stop radial gradient
+            let center = bounds.origin + vec2<f32>(background.solid.h, background.solid.s) * bounds.size;
+            let radii = vec2<f32>(background.solid.l, background.solid.a) * bounds.size;
+            var progress = 1e30;
+            if (all(radii > vec2<f32>(0.0))) {
+                progress = length((position - center) / radii);
+            }
+            color = multi_stop_color(prepared, background, progress, position);
         }
         case 2u: {
             // pattern slash
@@ -666,10 +763,14 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;
     quad.background.colors[0].percentage = input.background_params.y;
     quad.background.colors[1].percentage = input.background_params.z;
-    // A radial gradient's ellipse is in `solid`. Only its pixels read the instance
-    // for it, so the other quads don't pay for another varying.
-    if (input.background_tag == 4u) {
+    // A radial gradient's ellipse is in `solid`, as is a multi-stop linear gradient's
+    // box. Only their pixels read the instance for it, so the other quads don't pay
+    // for another varying.
+    if (input.background_tag >= 4u) {
         quad.background.solid = load_quad_solid(input.quad_id);
+    }
+    if (input.background_tag >= 5u) {
+        quad.background.gradient_stops = load_quad_gradient_stops(input.quad_id);
     }
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);

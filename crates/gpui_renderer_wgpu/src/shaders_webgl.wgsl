@@ -219,6 +219,12 @@ fn load_quad_solid(instance_id: u32) -> Hsla {
     return read_hsla(&cursor);
 }
 
+// `background.gradient_stops` alone, which is word 29 of a quad's 42.
+fn load_quad_gradient_stops(instance_id: u32) -> u32 {
+    var cursor = instance_cursor(instance_id * 42u + 29u);
+    return read_word(&cursor);
+}
+
 fn load_shadow(instance_id: u32) -> Shadow {
     var cursor = instance_cursor(instance_id * 30u);
     return Shadow(

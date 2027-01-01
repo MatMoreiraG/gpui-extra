@@ -1,7 +1,8 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
 use crate::{
-    App, Bounds, Corners, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad,
+    App, Background, Bounds, Corners, Edges, Fill, Hsla, Pixels, Style, Window,
+    color::BackgroundTag, quad,
 };
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
@@ -63,31 +64,42 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
+        let background_quad = |background: Background, mut border_color: Hsla| {
+            border_color.a = 0.;
+            quad(
+                bounds,
+                corner_radii,
+                background,
+                Edges::default(),
+                border_color,
+                self.border_style,
+            )
+        };
+        match &self.background {
+            Some(Fill::Color(color)) if !color.is_transparent() => {
+                let border_color = match color.tag {
                     BackgroundTag::Solid
                     | BackgroundTag::PatternSlash
                     | BackgroundTag::Checkerboard => color.solid,
 
-                    BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => color
+                    BackgroundTag::LinearGradient
+                    | BackgroundTag::RadialGradient
+                    | BackgroundTag::MultiStopLinearGradient
+                    | BackgroundTag::MultiStopRadialGradient => color
                         .colors
                         .first()
                         .map(|stop| stop.color)
                         .unwrap_or_default(),
-                },
-                None => Hsla::default(),
-            };
-            border_color.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background_color.unwrap_or_default(),
-                Edges::default(),
-                border_color,
-                self.border_style,
-            ));
+                };
+                window.paint_quad(background_quad(*color, border_color));
+            }
+            Some(Fill::MultiStopGradient(gradient)) if !gradient.is_transparent() => {
+                window.paint_multi_stop_gradient(
+                    background_quad(Background::default(), gradient.first_color()),
+                    gradient,
+                );
+            }
+            Some(Fill::Color(_) | Fill::MultiStopGradient(_)) | None => {}
         }
 
         window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);

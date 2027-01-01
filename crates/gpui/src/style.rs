@@ -8,8 +8,8 @@ use std::{
 use crate::{
     AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
     CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
-    FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
+    FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, MultiStopGradient, Pixels,
+    Point, PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
@@ -656,7 +656,7 @@ impl Style {
     pub fn has_opaque_background(&self) -> bool {
         self.background
             .as_ref()
-            .is_some_and(|fill| fill.color().is_some_and(|color| !color.is_transparent()))
+            .is_some_and(|fill| !fill.is_transparent())
     }
 
     /// Get the text style in this element style.
@@ -800,6 +800,8 @@ impl Default for Style {
 pub enum Fill {
     /// A solid color fill.
     Color(Background),
+    /// A gradient with two or more color stops.
+    MultiStopGradient(MultiStopGradient),
 }
 
 impl Fill {
@@ -809,6 +811,15 @@ impl Fill {
     pub fn color(&self) -> Option<Background> {
         match self {
             Fill::Color(color) => Some(*color),
+            Fill::MultiStopGradient(_) => None,
+        }
+    }
+
+    /// Returns whether the fill paints nothing.
+    fn is_transparent(&self) -> bool {
+        match self {
+            Fill::Color(color) => color.is_transparent(),
+            Fill::MultiStopGradient(gradient) => gradient.is_transparent(),
         }
     }
 }
@@ -834,6 +845,12 @@ impl From<Rgba> for Fill {
 impl From<Background> for Fill {
     fn from(background: Background) -> Self {
         Self::Color(background)
+    }
+}
+
+impl From<MultiStopGradient> for Fill {
+    fn from(gradient: MultiStopGradient) -> Self {
+        Self::MultiStopGradient(gradient)
     }
 }
 

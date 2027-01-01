@@ -1048,6 +1048,12 @@ impl MetalRenderer {
                     instance_bindings.rounded_clips.offset,
                     GlobalInputIndex::RoundedClips as usize,
                 );
+                // The generated GradientStop layout matches the scene array too.
+                command_encoder.setFragmentBuffer_offset_atIndex(
+                    Some(&instance_bindings.gradient_stops.buffer),
+                    instance_bindings.gradient_stops.offset,
+                    GlobalInputIndex::GradientStops as usize,
+                );
             }
 
             self.draw_opaque_quads(segment.quads(), instance_bindings, &command_encoder);
@@ -1768,6 +1774,7 @@ struct InstanceBinding {
 
 struct InstanceBindings {
     rounded_clips: InstanceBinding,
+    gradient_stops: InstanceBinding,
     quads: InstanceBinding,
     path_tiles: InstanceBinding,
     path_curves: InstanceBinding,
@@ -1795,6 +1802,8 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     }
     Ok(InstanceBindings {
         rounded_clips: writer.write(&scene.rounded_clips)?,
+        // Without multi-stop gradients this neither allocates nor takes up buffer space.
+        gradient_stops: writer.write(&scene.gradient_stops)?,
         quads: writer.write(&scene.quads)?,
         path_tiles: writer.write(&path_tiles)?,
         path_curves: writer.write(&path_curves)?,
@@ -1960,6 +1969,7 @@ enum GlobalInputIndex {
     ViewportSize = 0,
     DepthScale = 1,
     RoundedClips = 5,
+    GradientStops = 6,
 }
 
 #[repr(C)]

@@ -58,16 +58,20 @@ struct Background {
     // 2u is PatternSlash
     // 3u is Checkerboard
     // 4u is RadialGradient
+    // 5u is MultiStopLinearGradient
+    // 6u is MultiStopRadialGradient
     uint tag;
     // 0u is sRGB color
     // 1u is Oklab color
     uint color_space;
     // A radial gradient keeps its ellipse here, as fractions of the bounds:
-    // the center in (h, s) and the radii in (l, a).
+    // the center in (h, s) and the radii in (l, a). A multi-stop linear gradient
+    // keeps the box its line spans: the origin in (h, s) and the size in (l, a).
     Hsla solid;
     float gradient_angle_or_pattern_height;
     LinearColorStop colors[2];
-    uint pad;
+    // One more than the index of a multi-stop gradient's third stop, or 0u.
+    uint gradient_stops;
 };
 
 struct PreparedBackground {
@@ -319,7 +323,7 @@ PreparedBackground prepare_background(Background background) {
     output.tag = background.tag;
     output.color1 = float4(0.0, 0.0, 0.0, 0.0);
 
-    if (background.tag == 1 || background.tag == 4) {
+    if (background.tag == 1 || background.tag >= 4) {
         output.color0 = hsla_to_rgba(background.colors[0].color);
         output.color1 = hsla_to_rgba(background.colors[1].color);
         // Interpolating in Oklab means converting the endpoints once rather
@@ -371,6 +375,90 @@ float4 gradient_color(PreparedBackground prepared, Background background, float 
         t = step(start, progress);
     }
     return finish_gradient(prepared, background.color_space, t, position);
+}
+
+// A gradient's stop beyond its second.
+struct GradientStop {
+    Hsla color;
+    float position;
+    // How many stops of the same gradient follow this one.
+    float following;
+    float2 pad;
+};
+
+StructuredBuffer<GradientStop> extra_stops: register(t7);
+
+float4 prepare_stop_color(Hsla color, uint color_space) {
+    float4 rgba = hsla_to_rgba(color);
+    if (color_space == 1) {
+        rgba = srgb_to_oklab(rgba);
+    }
+    return rgba;
+}
+
+// A multi-stop gradient. The first two stops are in the instance, and the rest
+// are read from `extra_stops` up to the one that ends the segment holding the
+// pixel.
+float4 multi_stop_background(PreparedBackground prepared, Background background, Bounds bounds,
+                             float2 position) {
+    float2 solid_start = float2(background.solid.h, background.solid.s) * bounds.size;
+    float2 solid_extent = float2(background.solid.l, background.solid.a) * bounds.size;
+
+    // Without a line, every pixel is before it. An ellipse without an area leaves
+    // every pixel beyond it.
+    float progress;
+    if (prepared.tag == 5u) {
+        // The line spans the box that `solid` describes.
+        float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0)
+            * (M_PI_F / 180.0);
+        float2 direction = float2(cos(radians), sin(radians));
+        float extent = dot(abs(direction), solid_extent);
+        progress = -1e30;
+        if (extent > 0.0) {
+            float2 center = bounds.origin + solid_start + solid_extent * 0.5;
+            progress = 0.5 + dot(position - center, direction) / extent;
+        }
+    } else {
+        // `solid` describes the ellipse's center and radii.
+        progress = 1e30;
+        if (all(solid_extent > 0.0)) {
+            progress = length((position - (bounds.origin + solid_start)) / solid_extent);
+        }
+    }
+
+    float start = background.colors[0].percentage;
+    float end = max(background.colors[1].percentage, start);
+    PreparedBackground segment = prepared;
+    if (progress >= end && background.gradient_stops != 0u) {
+        uint index = background.gradient_stops - 1u;
+        GradientStop current = extra_stops[index];
+        Hsla previous = current.color;
+        bool passed = false;
+        start = end;
+        end = max(current.position, start);
+        [loop]
+        while (progress >= end && current.following != 0.0) {
+            previous = current.color;
+            passed = true;
+            index++;
+            current = extra_stops[index];
+            start = end;
+            end = max(current.position, start);
+        }
+        segment.color0 = prepared.color1;
+        if (passed) {
+            segment.color0 = prepare_stop_color(previous, background.color_space);
+        }
+        segment.color1 = prepare_stop_color(current.color, background.color_space);
+    }
+
+    float t = 0.0;
+    if (end > start) {
+        t = saturate((progress - start) / (end - start));
+    } else {
+        t = step(start, progress);
+    }
+    return finish_gradient(segment, background.color_space, t, position);
 }
 
 float4 background_color(PreparedBackground prepared, Background background, Bounds bounds,
@@ -595,8 +683,16 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
     }
 
     Quad quad = quads[input.quad_id];
-    float4 background =
-        background_color(input.background, quad.background, quad.bounds, input.position.xy);
+    // Not a conditional expression, which would evaluate both.
+    float4 background;
+    [branch]
+    if (input.background.tag >= 5u) {
+        background = multi_stop_background(input.background, quad.background, quad.bounds,
+                                           input.position.xy);
+    } else {
+        background =
+            background_color(input.background, quad.background, quad.bounds, input.position.xy);
+    }
     bool unrounded = !has_rounded_corners(quad.corner_radii);
 
     float2 size = quad.bounds.size;

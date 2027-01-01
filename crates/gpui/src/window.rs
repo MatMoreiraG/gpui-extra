@@ -39,9 +39,9 @@ use crate::{
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, PaintedPoints, Path, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PointSprite,
-    PolychromeSprite, Priority,
+    MouseUpEvent, MultiStopGradient, NativeViewId, PaintedPath, PaintedPoints, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PointSprite, PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
     Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
@@ -56,7 +56,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::{GpuContentMask, SpriteAnimation},
+    scene::{GpuContentMask, SpriteAnimation, store_gradient},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -5440,6 +5440,31 @@ impl Window {
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
 
+        let background = quad.background.opacity(self.element_opacity());
+        self.snap_and_insert_quad(quad, background);
+    }
+
+    /// Paint a quad like [`Self::paint_quad`], filled with a gradient that can have more
+    /// than two color stops. The gradient takes the place of `quad.background`, which is
+    /// ignored.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_multi_stop_gradient(&mut self, quad: PaintQuad, gradient: &MultiStopGradient) {
+        self.invalidator.debug_assert_paint();
+
+        let opacity = self.element_opacity();
+        let frame = &mut self.rendered_frame;
+        let stops = if frame.records.is_at_root() {
+            &mut frame.scene.gradient_stops
+        } else {
+            &mut frame.records.current().gradient_stops
+        };
+        let background = store_gradient(stops, gradient, opacity);
+        self.snap_and_insert_quad(quad, background);
+    }
+
+    /// Inserts `quad` with `background`, which already has the element's opacity.
+    fn snap_and_insert_quad(&mut self, quad: PaintQuad, background: Background) {
         let opacity = self.element_opacity();
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
@@ -5449,7 +5474,7 @@ impl Window {
             order: 0,
             bounds: snapped_bounds,
             content_mask: self.snapped_content_mask(),
-            background: quad.background.opacity(opacity),
+            background,
             border_color: quad.border_color.opacity(opacity),
             corner_radii,
             border_widths: snapped_border_widths,
@@ -13241,6 +13266,93 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui::test]
+    fn cached_view_replays_gradient_stops(cx: &mut TestAppContext) {
+        fn gradient(positions: &[f32]) -> crate::MultiStopGradient {
+            let stop = |position| crate::linear_color_stop(crate::red(), position);
+            crate::multi_stop_linear_gradient(
+                90.,
+                Bounds::new(point(0., 0.), size(1., 1.)),
+                [stop(0.), stop(0.1)],
+                positions.iter().copied().map(stop),
+            )
+        }
+
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div().size_full().bg(gradient(&[0.5, 1.]))
+            }
+        }
+
+        struct Root {
+            sibling_has_gradient: bool,
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let sibling = div().size(px(50.));
+                // Painted before the child, so it moves where the child's stops start.
+                let sibling = if self.sibling_has_gradient {
+                    sibling.bg(gradient(&[0.25]))
+                } else {
+                    sibling
+                };
+                div().child(sibling).child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            sibling_has_gradient: false,
+            child: child.clone(),
+        });
+
+        // The positions of the stops that each quad's background refers to.
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx);
+                let scene = &window.rendered_frame.scene;
+                let stops = scene
+                    .quads
+                    .iter()
+                    .map(|quad| {
+                        let first = (quad.background.gradient_stops as usize)
+                            .checked_sub(1)
+                            .expect("a gradient with stops of its own");
+                        let count = scene.gradient_stops[first].following as usize + 1;
+                        scene.gradient_stops[first..first + count]
+                            .iter()
+                            .map(|stop| stop.position)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                (stops, child.read(cx).renders)
+            })
+            .expect("draw window")
+        };
+
+        let (stops, renders) = draw(cx);
+        assert_eq!(stops, [vec![0.5, 1.]]);
+        window
+            .update(cx, |root, _, cx| {
+                root.sibling_has_gradient = true;
+                cx.notify();
+            })
+            .expect("update root");
+        // The child was replayed rather than rendered again.
+        assert_eq!(draw(cx), (vec![vec![0.25], vec![0.5, 1.]], renders));
     }
 
     #[gpui::test]

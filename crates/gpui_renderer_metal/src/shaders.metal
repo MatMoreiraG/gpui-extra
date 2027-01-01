@@ -114,6 +114,9 @@ PreparedBackground prepare_background(Background background);
 float dither_offset(float2 position);
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position);
+float4 multi_stop_background(PreparedBackground prepared, Background background,
+                             Bounds_ScaledPixels bounds, float2 position,
+                             const device GradientStop *stops);
 bool has_rounded_corners(Corners_ScaledPixels corner_radii);
 bool has_border(Edges_ScaledPixels border_widths);
 bool is_shaped(Quad quad);
@@ -188,15 +191,20 @@ vertex QuadFragmentInput quad_vertex(
 fragment float4 quad_fragment(QuadFragmentInput input [[stage_in]],
                               constant Quad *quads
                               [[buffer(QuadInputIndex_Quads)]],
-    const device ScaledRoundedClip *rounded_clips [[buffer(GlobalInputIndex_RoundedClips)]]) {
+    const device ScaledRoundedClip *rounded_clips [[buffer(GlobalInputIndex_RoundedClips)]],
+    const device GradientStop *gradient_stops [[buffer(GlobalInputIndex_GradientStops)]]) {
   float mask_alpha = clip_coverage(input.position.xy, input.clips, rounded_clips);
   if ((input.quad_id & SIMPLE_PRIMITIVE_FLAG) != 0u) {
     return input.background.color0 * float4(1., 1., 1., mask_alpha);
   }
 
   Quad quad = quads[input.quad_id];
-  float4 background = background_color(input.background, quad.background,
-                                       quad.bounds, input.position.xy);
+  float4 background =
+      input.background.tag >= 5u
+          ? multi_stop_background(input.background, quad.background, quad.bounds,
+                                  input.position.xy, gradient_stops)
+          : background_color(input.background, quad.background, quad.bounds,
+                             input.position.xy);
   bool unrounded = !has_rounded_corners(quad.corner_radii);
 
   float2 size = float2(quad.bounds.size.width, quad.bounds.size.height);
@@ -1416,7 +1424,7 @@ PreparedBackground prepare_background(Background background) {
   prepared.tag = background.tag;
   prepared.color1 = float4(0.0);
 
-  if (background.tag == 1u || background.tag == 4u) {
+  if (background.tag == 1u || background.tag >= 4u) {
     prepared.color0 = hsla_to_rgba(background.colors[0].color);
     prepared.color1 = hsla_to_rgba(background.colors[1].color);
     // Interpolating in Oklab means converting the endpoints once rather
@@ -1537,6 +1545,71 @@ float4 background_color(PreparedBackground prepared, Background background,
   }
 
   return color;
+}
+
+float4 prepare_stop_color(Hsla color, bool oklab) {
+  float4 rgba = hsla_to_rgba(color);
+  return oklab ? srgb_to_oklab(rgba) : rgba;
+}
+
+// A multi-stop gradient. The first two stops are in the instance, and the rest
+// are read from `stops` up to the one that ends the segment holding the pixel.
+float4 multi_stop_background(PreparedBackground prepared, Background background,
+                             Bounds_ScaledPixels bounds, float2 position,
+                             const device GradientStop *stops) {
+  float2 origin = float2(bounds.origin.x, bounds.origin.y);
+  float2 size = float2(bounds.size.width, bounds.size.height);
+  float2 solid_start = float2(background.solid.h, background.solid.s) * size;
+  float2 solid_extent = float2(background.solid.l, background.solid.a) * size;
+
+  // Without a line, every pixel is before it. An ellipse without an area leaves
+  // every pixel beyond it.
+  float progress;
+  if (prepared.tag == 5u) {
+    // The line spans the box that `solid` describes.
+    float radians = (fmod(background.gradient_angle_or_pattern_height, 360.0) - 90.0) *
+                    (M_PI_F / 180.0);
+    float2 direction = float2(cos(radians), sin(radians));
+    float extent = dot(abs(direction), solid_extent);
+    progress = -1e30;
+    if (extent > 0.0) {
+      float2 center = origin + solid_start + solid_extent * 0.5;
+      progress = 0.5 + dot(position - center, direction) / extent;
+    }
+  } else {
+    // `solid` describes the ellipse's center and radii.
+    progress = 1e30;
+    if (all(solid_extent > 0.0)) {
+      progress = length((position - (origin + solid_start)) / solid_extent);
+    }
+  }
+
+  bool oklab = background.color_space == 1u;
+  float start = background.colors[0].percentage;
+  float end = max(background.colors[1].percentage, start);
+  PreparedBackground segment = prepared;
+  if (progress >= end && background.gradient_stops != 0u) {
+    uint index = background.gradient_stops - 1u;
+    GradientStop stop = stops[index];
+    Hsla previous = stop.color;
+    bool passed = false;
+    start = end;
+    end = max(stop.position, start);
+    while (progress >= end && stop.following != 0.0) {
+      previous = stop.color;
+      passed = true;
+      index++;
+      stop = stops[index];
+      start = end;
+      end = max(stop.position, start);
+    }
+    segment.color0 = passed ? prepare_stop_color(previous, oklab) : prepared.color1;
+    segment.color1 = prepare_stop_color(stop.color, oklab);
+  }
+
+  float t = end > start ? saturate((progress - start) / (end - start))
+                        : step(start, progress);
+  return finish_gradient(segment, oklab, t, position);
 }
 
 bool has_rounded_corners(Corners_ScaledPixels corner_radii) {

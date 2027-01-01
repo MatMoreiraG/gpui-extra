@@ -8,9 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles, point,
-    size,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, MultiStopGradient, Path,
+    PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix,
+    path::PathTiles, point, size,
 };
 use smallvec::SmallVec;
 use std::{
@@ -42,6 +42,62 @@ pub struct RoundedClip<P: Clone + Debug + Default + PartialEq> {
     pub bounds: Bounds<P>,
     /// Radii of its inner edge.
     pub radii: Corners<P>,
+}
+
+/// A [`MultiStopGradient`]'s color stop beyond its second, as the renderers upload it.
+/// It is the size of a [`RoundedClip`], so that a renderer can keep both in one buffer.
+/// The layout is shared with the shaders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct GradientStop {
+    /// The stop's color.
+    pub color: Hsla,
+    /// Where the stop is along the gradient.
+    pub position: f32,
+    /// How many stops of the same gradient follow this one. A float, because shaders
+    /// that read this record as a clip get floats.
+    pub following: f32,
+    /// Fills the record up to the size of a clip.
+    pub pad: [f32; 2],
+}
+
+/// Adds a gradient's stops beyond its second to `buffer`, and returns the background of
+/// a primitive that paints the gradient from there.
+pub(crate) fn store_gradient(
+    buffer: &mut Vec<GradientStop>,
+    gradient: &MultiStopGradient,
+    opacity: f32,
+) -> Background {
+    if gradient.is_transparent() || opacity <= 0. {
+        return Background::default();
+    }
+    let mut background = gradient.background.opacity(opacity);
+    let count = gradient.more_stops.len();
+    if count == 0 {
+        background.gradient_stops = 0;
+        return background;
+    }
+    let stops = gradient
+        .more_stops
+        .iter()
+        .enumerate()
+        .map(|(index, stop)| GradientStop {
+            color: stop.color.opacity(opacity),
+            position: stop.percentage,
+            following: (count - 1 - index) as f32,
+            pad: [0.; 2],
+        });
+    // Primitives painted in a row with one gradient share its stops, as they share clips.
+    if buffer.len() < count
+        || !buffer[buffer.len() - count..]
+            .iter()
+            .copied()
+            .eq(stops.clone())
+    {
+        buffer.extend(stops);
+    }
+    background.gradient_stops = (buffer.len() - count) as u32 + 1;
+    background
 }
 
 impl<P: Clone + Debug + Default + PartialEq> ContentMask<P> {
@@ -424,6 +480,7 @@ pub struct Scene {
     /// `keep_first_painted_native_views` when a native view is painted more than once.
     native_view_paint_order: SmallVec<[(NativeViewId, HitboxId); 4]>,
     pub rounded_clips: Vec<ScaledRoundedClip>,
+    pub gradient_stops: Vec<GradientStop>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
@@ -450,8 +507,15 @@ impl Scene {
         mask.scale_into(factor, &mut self.rounded_clips)
     }
 
+    /// The background of a [`Quad`] in this scene that paints `gradient`, with the
+    /// gradient's stops beyond its second stored in this scene.
+    pub fn gradient_background(&mut self, gradient: &MultiStopGradient, opacity: f32) -> Background {
+        store_gradient(&mut self.gradient_stops, gradient, opacity)
+    }
+
     pub fn clear(&mut self) {
         self.rounded_clips.clear();
+        self.gradient_stops.clear();
         self.boundaries.clear();
         self.open_groups.clear();
         self.hidden_groups = 0;
@@ -834,15 +898,19 @@ impl Scene {
         &mut self,
         mut operations: &[PaintOperation<C>],
         clips: &[RoundedClip<ScaledPixels>],
+        gradient_stops: &[GradientStop],
         on_child: &mut impl FnMut(&mut Self, C),
     ) {
-        // Cached records own their clips. Earlier draws may have changed the scene offset.
+        // Cached records own their clips and gradient stops. Earlier draws may have
+        // changed where they start in the scene.
         let base = self.rounded_clips.len() as u32;
         self.rounded_clips.extend_from_slice(clips);
+        let stop_base = self.gradient_stops.len() as u32;
+        self.gradient_stops.extend_from_slice(gradient_stops);
         while let [operation, rest @ ..] = operations {
             match operation {
                 PaintOperation::Primitive(primitive) => {
-                    self.try_insert_primitive(primitive.rebased(base));
+                    self.try_insert_primitive(primitive.rebased(base, stop_base));
                     operations = rest;
                 }
                 PaintOperation::AnimatedSprite(sprite, animation) => {
@@ -862,7 +930,7 @@ impl Scene {
                             );
                             for op in &rest[..body_len] {
                                 if let PaintOperation::Primitive(primitive) = op {
-                                    self.push_primitive(&primitive.rebased(base), order);
+                                    self.push_primitive(&primitive.rebased(base, stop_base), order);
                                 }
                             }
                         }
@@ -1348,8 +1416,27 @@ impl Primitive {
             .intersect(&self.content_mask().bounds)
     }
 
-    fn rebased(&self, base: u32) -> Cow<'_, Self> {
-        if base == 0 || self.content_mask().clip_count == 0 {
+    /// Whether the primitive refers to gradient stops kept by its scene.
+    fn has_gradient_stops(&self) -> bool {
+        match self {
+            Primitive::Quad(quad) => quad.background.gradient_stops != 0,
+            // No public API paints these with a multi-stop gradient.
+            Primitive::Path(_) => false,
+            Primitive::Shadow(_)
+            | Primitive::Underline(_)
+            | Primitive::Points(_)
+            | Primitive::MonochromeSprite(_)
+            | Primitive::SubpixelSprite(_)
+            | Primitive::PolychromeSprite(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_) => false,
+        }
+    }
+
+    fn rebased(&self, base: u32, stop_base: u32) -> Cow<'_, Self> {
+        let moves_clips = base != 0 && self.content_mask().clip_count != 0;
+        let moves_stops = stop_base != 0 && self.has_gradient_stops();
+        if !moves_clips && !moves_stops {
             return Cow::Borrowed(self);
         }
         let mut primitive = self.clone();
@@ -1366,6 +1453,9 @@ impl Primitive {
             Primitive::NativeView(native_view) => &mut native_view.content_mask,
         };
         mask.rebase(base);
+        if moves_stops && let Primitive::Quad(quad) = &mut primitive {
+            quad.background.gradient_stops += stop_base;
+        }
         Cow::Owned(primitive)
     }
 
@@ -2445,7 +2535,7 @@ mod tests {
         let ops: [PaintOperation; 1] = [PaintOperation::Primitive(child.into())];
         let mut scene = Scene::default();
         scene.scale_content_mask(&rounded(20.), 2.);
-        scene.replay_operations(&ops, &clips, &mut |_, _| {});
+        scene.replay_operations(&ops, &clips, &[], &mut |_, _| {});
         scene.finish();
         let replayed = scene.quads[0].content_mask;
         assert_eq!((replayed.clip_start, replayed.clip_count), (1, 2));
@@ -2454,6 +2544,74 @@ mod tests {
         assert_eq!(scene.rounded_clips[2].radii.top_left, ScaledPixels(10.));
         scene.clear();
         assert!(scene.rounded_clips.is_empty());
+    }
+
+    fn gradient(positions: &[f32]) -> MultiStopGradient {
+        let stop = |position| crate::linear_color_stop(crate::red(), position);
+        crate::multi_stop_linear_gradient(
+            90.,
+            Bounds::new(point(0., 0.), size(1., 1.)),
+            [stop(0.), stop(0.1)],
+            positions.iter().copied().map(stop),
+        )
+    }
+
+    #[test]
+    fn gradients_store_only_the_stops_beyond_the_second() {
+        let mut scene = Scene::default();
+        let two = scene.gradient_background(&gradient(&[]), 1.);
+        assert_eq!(two.gradient_stops, 0);
+        assert!(scene.gradient_stops.is_empty());
+
+        let three = scene.gradient_background(&gradient(&[0.5]), 1.);
+        let six = scene.gradient_background(&gradient(&[0.2, 0.4, 0.6, 0.8]), 0.5);
+        assert_eq!((three.gradient_stops, six.gradient_stops), (1, 2));
+        assert_eq!(
+            scene
+                .gradient_stops
+                .iter()
+                .map(|stop| (stop.position, stop.following, stop.color.a))
+                .collect::<Vec<_>>(),
+            [
+                (0.5, 0., 1.),
+                (0.2, 3., 0.5),
+                (0.4, 2., 0.5),
+                (0.6, 1., 0.5),
+                (0.8, 0., 0.5),
+            ]
+        );
+
+        // The same gradient again shares the stops.
+        let again = scene.gradient_background(&gradient(&[0.2, 0.4, 0.6, 0.8]), 0.5);
+        assert_eq!(again.gradient_stops, 2);
+        assert_eq!(scene.gradient_stops.len(), 5);
+
+        // Faded out entirely, it paints nothing and stores nothing.
+        assert!(
+            scene
+                .gradient_background(&gradient(&[0.9]), 0.)
+                .is_transparent()
+        );
+        assert_eq!(scene.gradient_stops.len(), 5);
+
+        scene.clear();
+        assert!(scene.gradient_stops.is_empty());
+    }
+
+    #[test]
+    fn gradient_stops_rebase_on_replay() {
+        let mut stops = Vec::new();
+        let mut child = quad(0.);
+        child.background = store_gradient(&mut stops, &gradient(&[0.5]), 1.);
+        let operations: [PaintOperation; 1] = [PaintOperation::Primitive(child.into())];
+
+        let mut scene = Scene::default();
+        scene.gradient_background(&gradient(&[0.7, 0.8]), 1.);
+        scene.replay_operations(&operations, &[], &stops, &mut |_, _| {});
+        scene.finish();
+
+        assert_eq!(scene.quads[0].background.gradient_stops, 3);
+        assert_eq!(scene.gradient_stops[2].position, 0.5);
     }
 
     fn point_sprite(x: f32) -> PointSprite {
@@ -2594,7 +2752,7 @@ mod tests {
 
         let mut scene = Scene::default();
         scene.scale_content_mask(&rounded, 2.);
-        scene.replay_operations(&ops, &clips, &mut |_, _| {});
+        scene.replay_operations(&ops, &clips, &[], &mut |_, _| {});
         scene.finish();
 
         let replayed = &scene.points[0];
@@ -2858,7 +3016,7 @@ mod tests {
         // Replay twice in a row to verify repeated replays preserve batching.
         for _ in 0..2 {
             let mut replayed = Scene::default();
-            replayed.replay_operations(&operations, &[], &mut |_, _| {});
+            replayed.replay_operations(&operations, &[], &[], &mut |_, _| {});
             assert_eq!(batch_labels(&mut replayed), expected);
             assert_eq!(draw_orders(&replayed), draw_orders(&direct));
         }
@@ -2866,7 +3024,7 @@ mod tests {
         // Replaying a flat layer inside an already-open layer falls back cleanly.
         let mut nested = Scene::default();
         nested.push_layer();
-        nested.replay_operations(&operations, &[], &mut |_, _| {});
+        nested.replay_operations(&operations, &[], &[], &mut |_, _| {});
         nested.pop_layer();
         nested.finish();
         assert_eq!(nested.quads.len(), direct.quads.len());

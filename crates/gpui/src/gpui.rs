@@ -165,10 +165,10 @@ pub use atlas::{AtlasTextureId, AtlasTextureKind, AtlasTile, TileId};
 #[doc(hidden)]
 pub use color::premultiply;
 pub use color::{
-    Background, ColorSpace, Hsla, LinearColorStop, Rgba, black, blue, checkerboard, green, hsla,
-    linear_color_stop, linear_gradient, opaque_grey, pattern_slash, radial_gradient, red, rgb,
-    rgba, solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white,
-    yellow,
+    Background, ColorSpace, Hsla, LinearColorStop, MultiStopGradient, Rgba, black, blue,
+    checkerboard, green, hsla, linear_color_stop, linear_gradient, multi_stop_linear_gradient,
+    multi_stop_radial_gradient, opaque_grey, pattern_slash, radial_gradient, red, rgb, rgba,
+    solid_background, swap_rgba_pa_to_bgra, transparent_black, transparent_white, white, yellow,
 };
 #[cfg(feature = "profiler")]
 pub use debug_overlay::DebugFrameOverlayMode;
@@ -298,11 +298,12 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BackdropBlur, BackdropBlurPass, BorderStyle, ContentMask, DrawOrder, GpuContentMask, HitboxId,
-    MonochromeSprite, NativeViewId, PaddedBool32, PaintNativeView, PaintSurface, PaintedPath,
-    PaintedPoints, PathPaint, PointInstance, PointShape, PointSprite, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, RenderPassBoundary, RoundedClip, Scene, SceneSegment, SegmentTargets,
-    Shadow, SpriteAnimationId, SubpixelSprite, TargetPlan, Underline, quad_depth, quad_depth_scale,
+    BackdropBlur, BackdropBlurPass, BorderStyle, ContentMask, DrawOrder, GpuContentMask,
+    GradientStop, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32, PaintNativeView,
+    PaintSurface, PaintedPath, PaintedPoints, PathPaint, PointInstance, PointShape, PointSprite,
+    PolychromeSprite, Primitive, PrimitiveBatch, Quad, RenderPassBoundary, RoundedClip, Scene,
+    SceneSegment, SegmentTargets, Shadow, SpriteAnimationId, SubpixelSprite, TargetPlan, Underline,
+    quad_depth, quad_depth_scale,
 };
 pub use shared_uri::SharedUri;
 pub use spring::{

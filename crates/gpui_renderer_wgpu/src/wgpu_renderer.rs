@@ -2,9 +2,9 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PaintedPoints, PrimitiveBatch,
-    RenderPassBoundary, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, Bounds, Corners, DevicePixels, GpuSpecs, GradientStop, Hsla, PaintedPath,
+    PaintedPoints, Point, PrimitiveBatch, RenderPassBoundary, RoundedClip, ScaledPixels, Scene,
+    Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -71,6 +71,43 @@ struct GlobalParams {
     quad_count: u32,
     premultiplied_alpha: u32,
     clip_base: u32,
+    /// Where this frame's gradient stops start, counted in rounded clips.
+    gradient_stop_base: u32,
+    /// Keeps the size a multiple of 16 bytes, as WebGL requires of a uniform block.
+    pad: [u32; 3],
+}
+
+/// The rounded clips and then the gradient stops, as records of one buffer. The path
+/// pipeline already reads four storage buffers, the most that downlevel limits allow,
+/// so the stops can't have a binding of their own.
+fn clips_and_gradient_stops(scene: &Scene) -> Vec<RoundedClip<ScaledPixels>> {
+    let stops = scene.gradient_stops.iter().map(|stop| {
+        let &GradientStop {
+            color: Hsla { h, s, l, a },
+            position,
+            following,
+            pad: [pad0, pad1],
+        } = stop;
+        RoundedClip {
+            bounds: Bounds {
+                origin: Point {
+                    x: ScaledPixels(h),
+                    y: ScaledPixels(s),
+                },
+                size: Size {
+                    width: ScaledPixels(l),
+                    height: ScaledPixels(a),
+                },
+            },
+            radii: Corners {
+                top_left: ScaledPixels(position),
+                top_right: ScaledPixels(following),
+                bottom_right: ScaledPixels(pad0),
+                bottom_left: ScaledPixels(pad1),
+            },
+        }
+    });
+    scene.rounded_clips.iter().copied().chain(stops).collect()
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1831,7 +1868,10 @@ impl WgpuRendererCore {
             })?;
         // Write these last so quads still start at instance zero on WebGL.
         // Even an unused storage binding must hold one whole RoundedClip.
-        let clips = if scene.rounded_clips.is_empty() {
+        let clips = if !scene.gradient_stops.is_empty() {
+            let records = clips_and_gradient_stops(scene);
+            self.write_instance_data(&mut instance_offset, &records)?
+        } else if scene.rounded_clips.is_empty() {
             InstanceAllocation {
                 offset: 0,
                 size: std::mem::size_of::<gpui::RoundedClip<ScaledPixels>>() as u64,
@@ -1841,6 +1881,7 @@ impl WgpuRendererCore {
             self.write_instance_data(&mut instance_offset, &scene.rounded_clips)?
         };
         let clip_base = clips.first_instance;
+        let gradient_stop_base = scene.rounded_clips.len() as u32;
         let globals_bind_group = self.globals_bind_group(clips);
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
@@ -1851,6 +1892,8 @@ impl WgpuRendererCore {
             quad_count: scene.quads.len() as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
             clip_base,
+            gradient_stop_base,
+            pad: [0; 3],
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -3405,12 +3448,91 @@ impl RenderingParameters {
 mod tests {
     use super::*;
     use gpui::{
-        BorderStyle, ColorSpace, Corners, Edges, GpuContentMask, Hsla, MonochromeSprite, PathCurve,
-        PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient, radial_gradient,
+        BorderStyle, ColorSpace, Edges, GpuContentMask, MonochromeSprite, PathCurve, PathPaint,
+        PathTile, PolychromeSprite, Quad, Shadow, SubpixelSprite, Underline, linear_color_stop,
+        linear_gradient, multi_stop_linear_gradient, radial_gradient,
     };
     #[cfg(target_os = "linux")]
-    use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+    use gpui::PlatformHeadlessRenderer;
+
+    #[test]
+    fn gradient_stops_follow_the_rounded_clips_in_records_of_their_size() {
+        assert_eq!(
+            std::mem::size_of::<GradientStop>(),
+            std::mem::size_of::<RoundedClip<ScaledPixels>>()
+        );
+        let mut scene = Scene::default();
+        scene.rounded_clips.push(RoundedClip {
+            bounds: Bounds::default(),
+            radii: Corners::default(),
+        });
+        scene.gradient_stops.push(GradientStop {
+            color: Hsla {
+                h: 1.0,
+                s: 2.0,
+                l: 3.0,
+                a: 4.0,
+            },
+            position: 5.0,
+            following: 6.0,
+            pad: [7.0, 8.0],
+        });
+
+        let records = clips_and_gradient_stops(&scene);
+        let bytes = unsafe { WgpuRendererCore::instance_bytes(&records) };
+        let words: &[f32] = bytemuck::cast_slice(bytes);
+        assert_eq!(words[..8], [0.0; 8]);
+        assert_eq!(words[8..], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn multi_stop_gradient_paints_every_segment() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let stop = |hex, position| linear_color_stop(gpui::rgb(hex), position);
+        let gradient = multi_stop_linear_gradient(
+            90.,
+            Bounds {
+                origin: gpui::point(0., 0.),
+                size: gpui::size(1., 1.),
+            },
+            [stop(0xff0000, 0.), stop(0x00ff00, 0.25)],
+            [
+                stop(0x0000ff, 0.5),
+                stop(0xffffff, 0.75),
+                stop(0xff0000, 1.),
+            ],
+        );
+        let mut scene = Scene::default();
+        let mut quad = solid_quad(0., 0., 100., 4., gpui::transparent_black());
+        quad.background = scene.gradient_background(&gradient, 1.);
+        // A clip ahead of the stops in their buffer.
+        scene.rounded_clips.push(RoundedClip {
+            bounds: quad.bounds,
+            radii: Corners::default(),
+        });
+        quad.content_mask.clip_count = 1;
+        scene.insert_primitive(quad);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, device_size(100, 4))?;
+        for (x, expected) in [
+            (0, [0, 0, 255]),
+            (25, [0, 255, 0]),
+            (50, [255, 0, 0]),
+            (75, [255, 255, 255]),
+            (99, [0, 0, 255]),
+        ] {
+            let pixel = image.pixels()[x];
+            for (channel, expected) in pixel.into_iter().zip(expected) {
+                assert!(
+                    (channel as i32 - expected).abs() <= 16,
+                    "x={x}, pixel={pixel:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
@@ -4014,6 +4136,24 @@ mod tests {
                 37.0_f32.to_bits(),
             ]
         );
+
+        // `load_quad_gradient_stops` reads word 29.
+        let mut scene = Scene::default();
+        let multi_stop = Quad {
+            background: scene.gradient_background(
+                &multi_stop_linear_gradient(
+                    0.,
+                    Bounds::default(),
+                    [stop, stop],
+                    [linear_color_stop(gpui::red(), 1.0)],
+                ),
+                1.,
+            ),
+            ..quad
+        };
+        let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&multi_stop)) };
+        let words: &[u32] = bytemuck::cast_slice(bytes);
+        assert_eq!(words[29], 1);
     }
 
     #[test]
