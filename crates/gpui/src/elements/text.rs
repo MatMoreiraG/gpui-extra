@@ -3,10 +3,10 @@ use crate::elements::interactivity::tooltip::{
 };
 use crate::{
     AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign, TextOverflow,
-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity, WrappedLine,
-    WrappedLineLayout, taffy::LeafMeasurement,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
+    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrapAffinity,
+    WrappedLine, WrappedLineLayout, taffy::LeafMeasurement,
 };
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -373,6 +373,13 @@ pub struct StyledText {
     delayed_highlights: Option<Vec<(Range<usize>, HighlightStyle)>>,
     delayed_font_family_overrides: Option<Vec<(Range<usize>, SharedString)>>,
     layout: TextLayout,
+    caret: Option<TextCaret>,
+}
+
+struct TextCaret {
+    index: usize,
+    color: Hsla,
+    width: Pixels,
 }
 
 impl StyledText {
@@ -384,7 +391,23 @@ impl StyledText {
             delayed_highlights: None,
             delayed_font_family_overrides: None,
             layout: TextLayout::default(),
+            caret: None,
         }
+    }
+
+    /// Paints a line-height caret at a UTF-8 byte boundary without reserving space.
+    /// At a soft wrap the caret sits at the end of the preceding row, following
+    /// [`TextLayout::position_for_index`]. Invalid indices and nonpositive widths
+    /// hide the caret.
+    pub fn with_caret(mut self, index: usize, color: impl Into<Hsla>, width: Pixels) -> Self {
+        self.caret =
+            (self.text.is_char_boundary(index) && width > Pixels::ZERO && width.0.is_finite())
+                .then(|| TextCaret {
+                    index,
+                    color: color.into(),
+                    width,
+                });
+        self
     }
 
     /// Get the layout for this element. This can be used to map indices to pixels and vice versa.
@@ -596,7 +619,13 @@ impl Element for StyledText {
         window: &mut Window,
         cx: &mut App,
     ) {
-        self.layout.paint(&self.text, window, cx)
+        self.layout.paint(&self.text, window, cx);
+        if let Some(caret) = &self.caret
+            && let Some(origin) = self.layout.position_for_index(caret.index)
+        {
+            let bounds = Bounds::new(origin, crate::size(caret.width, self.layout.line_height()));
+            window.paint_quad(crate::fill(bounds, caret.color));
+        }
     }
 }
 
@@ -1442,6 +1471,60 @@ mod tests {
     use crate::{
         InputEvent, ParentElement as _, Render, Styled as _, TestAppContext, div, point, px, size,
     };
+
+    #[crate::test]
+    fn styled_text_caret_follows_wrapped_and_hard_lines(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        let source = "é start middle\nβend\n";
+        let origin = point(px(13.), px(23.));
+        let space = size(px(80.), px(200.));
+        let plain = StyledText::new(source);
+        let baseline = plain.layout().clone();
+        window.draw(origin, space, |_, _| plain);
+        let middle = source.find("dd").unwrap();
+        let end = source.find("end").unwrap();
+        assert!(baseline.position_for_index(middle).unwrap().y > origin.y);
+        assert!(
+            baseline.position_for_index(end).unwrap().y
+                > baseline.position_for_index(middle).unwrap().y
+        );
+
+        for index in [0, middle, end, source.len()] {
+            let text = StyledText::new(source).with_caret(index, crate::red(), px(3.));
+            let layout = text.layout().clone();
+            window.draw(origin, space, |_, _| text);
+            assert_eq!(layout.text(), source);
+            assert_eq!(layout.bounds(), baseline.bounds());
+            let position = baseline.position_for_index(index).unwrap();
+            assert_eq!(
+                layout.index_for_position(position),
+                baseline.index_for_position(position)
+            );
+            window.update(|window, _| {
+                let quads = window.painted_quads();
+                assert_eq!(quads.len(), 1);
+                assert_eq!(quads[0].background.as_solid(), Some(crate::red()));
+                let expected = Bounds::new(position, size(px(3.), baseline.line_height()));
+                assert_eq!(
+                    quads[0].bounds,
+                    window
+                        .pixel_snap_bounds(expected)
+                        .scale(window.scale_factor())
+                );
+            });
+        }
+    }
+
+    #[crate::test]
+    fn styled_text_skips_invalid_carets(cx: &mut TestAppContext) {
+        let mut window = cx.add_empty_window();
+        for (index, width) in [(1, px(2.)), (3, px(2.)), (0, px(0.))] {
+            window.draw(Point::default(), size(px(100.), px(100.)), |_, _| {
+                StyledText::new("é").with_caret(index, crate::red(), width)
+            });
+            window.update(|window, _| assert!(window.painted_quads().is_empty()));
+        }
+    }
 
     #[crate::test]
     fn text_layout_hit_tests_aligned_text(cx: &mut crate::TestAppContext) {
