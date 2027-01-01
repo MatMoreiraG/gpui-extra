@@ -5,7 +5,7 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    RenderPassBoundary, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -117,8 +117,74 @@ impl InstanceBufferPool {
     }
 }
 
+/// Drawables can be framebuffer-only. Keep earlier segments in private
+/// shader-readable textures, alternating so a pass never samples its output.
+struct BackdropTargets {
+    textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+}
+
+impl BackdropTargets {
+    fn prepare(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        boundaries: usize,
+    ) -> Result<()> {
+        if self.textures.first().is_some_and(|texture| {
+            texture.width() != target.width() || texture.height() != target.height()
+        }) {
+            self.textures.clear();
+        }
+        while self.textures.len() < boundaries.min(2) {
+            let descriptor = MTLTextureDescriptor::new();
+            // SAFETY: These are the dimensions of a valid render target on this device.
+            unsafe {
+                descriptor.setWidth(target.width());
+                descriptor.setHeight(target.height());
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            self.textures.push(
+                device
+                    .newTextureWithDescriptor(&descriptor)
+                    .context("allocating backdrop texture")?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Composite the previous pass at full size with blending and depth writes
+    /// disabled. The encoder is fresh and no opaque quads have been submitted.
+    fn apply_boundary(
+        &self,
+        boundary: RenderPassBoundary,
+        source: &ProtocolObject<dyn MTLTexture>,
+        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        match boundary {
+            RenderPassBoundary::Backdrop => {
+                encoder.setRenderPipelineState(&self.pipeline);
+                // SAFETY: The fragment shader reads the previous segment at slot
+                // zero. Metal retains it, and the vertex shader uses no buffers.
+                unsafe {
+                    encoder.setFragmentTexture_atIndex(Some(source), 0);
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Triangle,
+                        0,
+                        3,
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    backdrop: Option<BackdropTargets>,
     layer: Option<Retained<CAMetalLayer>>,
     is_apple_gpu: bool,
     is_unified_memory: bool,
@@ -379,6 +445,8 @@ impl MetalRenderer {
 
         Ok(Self {
             device,
+            library,
+            backdrop: None,
             layer,
             presents_with_transaction: false,
             is_apple_gpu,
@@ -738,115 +806,154 @@ impl MetalRenderer {
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
-
-        let command_encoder = new_command_encoder_for_texture(
-            &command_buffer,
-            texture,
-            &depth_texture,
-            viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
-        )?;
-        let depth_scale = quad_depth_scale(scene.quads.len());
-        // SAFETY: Metal copies both values, which match every vertex shader's
-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
-        unsafe {
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&viewport_size).cast(),
-                mem::size_of_val(&viewport_size),
-                GlobalInputIndex::ViewportSize as usize,
-            );
-            command_encoder.setVertexBytes_length_atIndex(
-                ptr::NonNull::from(&depth_scale).cast(),
-                mem::size_of_val(&depth_scale),
-                GlobalInputIndex::DepthScale as usize,
-            );
-        }
-
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
-
-        let mut quad_cursor: u32 = 0;
-        let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
-            // Quad shaders assign each quad its own depth.
-            // In every other batch type, the depth is fixed to the position of the quad cursor.
-            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                (0.0, 1.0)
-            } else {
-                let depth = quad_depth(quad_cursor, depth_scale) as f64;
-                (depth, depth)
-            };
-            command_encoder.setViewport(MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: i32::from(viewport_size.width) as f64,
-                height: i32::from(viewport_size.height) as f64,
-                znear,
-                zfar,
-            });
-
-            match batch {
-                PrimitiveBatch::Shadows(range) => {
-                    self.draw_shadows(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Quads(range) => {
-                    quad_cursor += range.len() as u32;
-                    self.draw_quads(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::Paths(range) => {
-                    let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
-                        .iter()
-                        .map(PaintedPath::tile_count)
-                        .sum::<usize>();
-                    self.draw_path_tiles(
-                        tiles_start..path_tile_cursor,
-                        instance_bindings,
-                        &command_encoder,
-                    )
-                }
-                PrimitiveBatch::Underlines(range) => {
-                    self.draw_underlines(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
-                    .draw_monochrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
-                    .draw_polychrome_sprites(
-                        texture_id,
-                        range,
-                        instance_bindings,
-                        &command_encoder,
-                    ),
-                PrimitiveBatch::Surfaces(range) => {
-                    if let Err(error) = self.draw_surfaces(
-                        &scene.surfaces[range.clone()],
-                        range.start,
-                        instance_bindings,
-                        &command_encoder,
-                        surface_textures,
-                    ) {
-                        command_encoder.endEncoding();
-                        return Err(error);
-                    }
-                }
-                PrimitiveBatch::NativeViews(range) => {
-                    self.draw_native_views(range, instance_bindings, &command_encoder)
-                }
-                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+        let segments = scene.segments();
+        if segments.len() > 1 {
+            if self.backdrop.is_none() {
+                self.backdrop = Some(BackdropTargets {
+                    textures: Vec::new(),
+                    pipeline: build_pipeline_state(
+                        &self.device,
+                        &self.library,
+                        "backdrop",
+                        "backdrop_vertex",
+                        "backdrop_fragment",
+                        MTLPixelFormat::BGRA8Unorm,
+                        None,
+                    )?,
+                });
             }
+            self.backdrop
+                .as_mut()
+                .context("missing backdrop")?
+                .prepare(&self.device, texture, segments.len() - 1)?;
         }
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        let mut path_tile_cursor = 0;
+        for (index, segment) in segments.enumerate() {
+            let target: &ProtocolObject<dyn MTLTexture> = if segment.is_last {
+                texture
+            } else {
+                &self
+                    .backdrop
+                    .as_ref()
+                    .context("missing backdrop target")?
+                    .textures[index % 2]
+            };
+            let command_encoder = new_command_encoder_for_texture(
+                &command_buffer,
+                target,
+                &depth_texture,
+                viewport_size,
+                MTLClearColor {
+                    red: 0.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha,
+                },
+            )?;
+            if let Some(boundary) = segment.boundary {
+                let backdrop = self.backdrop.as_ref().context("missing backdrop source")?;
+                backdrop.apply_boundary(
+                    boundary,
+                    &backdrop.textures[(index - 1) % 2],
+                    &command_encoder,
+                );
+            }
+            // SAFETY: Metal copies both values, which match every vertex shader's
+            // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+            unsafe {
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&viewport_size).cast(),
+                    mem::size_of_val(&viewport_size),
+                    GlobalInputIndex::ViewportSize as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    ptr::NonNull::from(&depth_scale).cast(),
+                    mem::size_of_val(&depth_scale),
+                    GlobalInputIndex::DepthScale as usize,
+                );
+            }
 
-        command_encoder.endEncoding();
+            self.draw_opaque_quads(segment.quads(), instance_bindings, &command_encoder);
+            command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+
+            let mut quad_cursor = segment.quads().start as u32;
+            for batch in segment.batches() {
+                // Quad shaders assign each quad its own depth.
+                // In every other batch type, the depth is fixed to the position of the quad cursor.
+                let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                    (0.0, 1.0)
+                } else {
+                    let depth = quad_depth(quad_cursor, depth_scale) as f64;
+                    (depth, depth)
+                };
+                command_encoder.setViewport(MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: i32::from(viewport_size.width) as f64,
+                    height: i32::from(viewport_size.height) as f64,
+                    znear,
+                    zfar,
+                });
+
+                match batch {
+                    PrimitiveBatch::Shadows(range) => {
+                        self.draw_shadows(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Quads(range) => {
+                        quad_cursor += range.len() as u32;
+                        self.draw_quads(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Paths(range) => {
+                        let tiles_start = path_tile_cursor;
+                        path_tile_cursor += scene.paths[range]
+                            .iter()
+                            .map(PaintedPath::tile_count)
+                            .sum::<usize>();
+                        self.draw_path_tiles(
+                            tiles_start..path_tile_cursor,
+                            instance_bindings,
+                            &command_encoder,
+                        )
+                    }
+                    PrimitiveBatch::Underlines(range) => {
+                        self.draw_underlines(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                        .draw_monochrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                        .draw_polychrome_sprites(
+                            texture_id,
+                            range,
+                            instance_bindings,
+                            &command_encoder,
+                        ),
+                    PrimitiveBatch::Surfaces(range) => {
+                        if let Err(error) = self.draw_surfaces(
+                            &scene.surfaces[range.clone()],
+                            range.start,
+                            instance_bindings,
+                            &command_encoder,
+                            surface_textures,
+                        ) {
+                            command_encoder.endEncoding();
+                            return Err(error);
+                        }
+                    }
+                    PrimitiveBatch::NativeViews(range) => {
+                        self.draw_native_views(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                }
+            }
+
+            command_encoder.endEncoding();
+        }
 
         Ok(command_buffer)
     }
@@ -886,14 +993,15 @@ impl MetalRenderer {
 
     fn draw_opaque_quads(
         &self,
-        quad_count: usize,
+        quads: Range<usize>,
         instance_bindings: &InstanceBindings,
         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
-        if quad_count == 0 {
+        if quads.is_empty() {
             return;
         }
-        let quad_count_value = quad_count as u32;
+        // The shader indexes backwards from this exclusive end.
+        let quad_count_value = quads.end as u32;
 
         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
@@ -914,7 +1022,7 @@ impl MetalRenderer {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                quad_count,
+                quads.len(),
                 0,
             );
         }
