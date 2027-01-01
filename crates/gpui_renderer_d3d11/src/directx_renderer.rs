@@ -151,6 +151,7 @@ struct DirectXResources {
     backdrop: Option<BackdropTexture>,
     /// One layer for each depth of opacity groups reached so far.
     layers: Vec<LayerTexture>,
+    blur: Option<Box<BackdropBlurPipeline>>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -161,10 +162,110 @@ struct BackdropTexture {
     view: ID3D11ShaderResourceView,
 }
 
+impl BackdropTexture {
+    fn new(device: &ID3D11Device, target: &ID3D11Texture2D) -> Result<Self> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: The output descriptor is writable and the target is live.
+        unsafe { target.GetDesc(&mut desc) };
+        desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+        desc.MiscFlags = 0;
+        let mut texture = None;
+        // SAFETY: The descriptor matches the source dimensions and format.
+        // No initial data is read and the output slot is writable.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let texture = texture.context("creating backdrop texture")?;
+        let mut view = None;
+        // SAFETY: The matching device owns a shader-readable texture with
+        // a typed color format, so the default view covers the whole texture.
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+        Ok(Self {
+            texture,
+            view: view.context("creating backdrop shader resource view")?,
+        })
+    }
+}
+
+struct BackdropBlurPipeline {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    scratch: BackdropTexture,
+    scratch_target: ID3D11RenderTargetView,
+}
+
+impl BackdropBlurPipeline {
+    fn new(device: &ID3D11Device, target: &ID3D11Texture2D) -> Result<Self> {
+        let scratch = BackdropTexture::new(device, target)?;
+        let mut scratch_target = None;
+        // SAFETY: The typed scratch texture supports render target binding
+        // and the default view covers its single mip level.
+        unsafe {
+            device.CreateRenderTargetView(&scratch.texture, None, Some(&mut scratch_target))?
+        };
+        Ok(Self {
+            vertex: create_vertex_shader(
+                device,
+                shader_bytes(ShaderModule::BackdropBlur, ShaderStage::Vertex)?,
+            )?,
+            fragment: create_fragment_shader(
+                device,
+                shader_bytes(ShaderModule::BackdropBlur, ShaderStage::Fragment)?,
+            )?,
+            params: create_constant_buffer::<gpui::BackdropBlurPass>(device)?
+                .context("creating blur constants")?,
+            scratch,
+            scratch_target: scratch_target.context("creating blur render target view")?,
+        })
+    }
+
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        sampler: &Option<ID3D11SamplerState>,
+        source: &ID3D11ShaderResourceView,
+        resources: &DirectXResources,
+        group_depth: usize,
+        blur: gpui::BackdropBlur,
+    ) -> Result<()> {
+        let [horizontal, vertical] = blur.shader_passes();
+        let (_, target_view) = resources.target(group_depth)?;
+        let target = target_view.as_ref().context("render target view missing")?;
+        for (input, output, params) in [
+            (source, &self.scratch_target, &horizontal),
+            (&self.scratch.view, target, &vertical),
+        ] {
+            update_buffer(context, &self.params, slice::from_ref(params))?;
+            // SAFETY: All resources belong to the immediate context's device.
+            // The triangle has no vertex inputs. Neither SRV aliases the output,
+            // and both are unbound before the next pass or backdrop capture.
+            unsafe {
+                context.OMSetRenderTargets(Some(&[Some(output.clone())]), None);
+                context.OMSetBlendState(None, None, u32::MAX);
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                context.VSSetShader(&self.vertex, None);
+                context.PSSetShader(&self.fragment, None);
+                context.PSSetConstantBuffers(2, Some(&[Some(self.params.clone())]));
+                context.PSSetSamplers(0, Some(slice::from_ref(sampler)));
+                context.PSSetShaderResources(5, Some(&[Some(input.clone()), Some(source.clone())]));
+                context.Draw(3, 0);
+                context.PSSetShaderResources(5, Some(&[None, None]));
+            }
+        }
+        // SAFETY: Restore the segment's matching color and freshly cleared
+        // depth attachments before the opaque prepass.
+        unsafe {
+            context.OMSetRenderTargets(
+                Some(slice::from_ref(target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+        }
+        Ok(())
+    }
+}
+
 struct LayerTexture {
-    texture: ID3D11Texture2D,
+    color: BackdropTexture,
     target: Option<ID3D11RenderTargetView>,
-    view: ID3D11ShaderResourceView,
 }
 
 /// Shaders for a draw that has no instance buffer of its own.
@@ -551,6 +652,33 @@ impl D3D11Renderer {
                         // The destination already contains the accumulated color.
                         // Effects can now bind the returned SRV without aliasing it.
                         resources.capture_backdrop(devices, segment.group_depth)?;
+                    }
+                    RenderPassBoundary::BackdropBlur(blur) => {
+                        let source = resources
+                            .capture_backdrop(devices, segment.group_depth)?
+                            .clone();
+                        if resources.blur.is_none() {
+                            let target = resources
+                                .render_target
+                                .as_ref()
+                                .context("render target missing")?;
+                            resources.blur = Some(Box::new(BackdropBlurPipeline::new(
+                                &devices.device,
+                                target,
+                            )?));
+                        }
+                        resources
+                            .blur
+                            .as_ref()
+                            .context("missing blur pipeline")?
+                            .draw(
+                                &devices.device_context,
+                                &self.globals.sampler,
+                                &source,
+                                resources,
+                                segment.group_depth,
+                                blur,
+                            )?;
                     }
                     RenderPassBoundary::BeginGroup { opacity: _ } => {
                         resources.begin_group(devices, segment.group_depth)?;
@@ -1059,7 +1187,7 @@ impl D3D11Renderer {
             opacity.to_bits(),
         )?;
         let shaders = &self.pipelines.composite;
-        let view = Some(layer.view.clone());
+        let view = Some(layer.color.view.clone());
         // SAFETY: The layer is not bound as a render target, so the pixel shader
         // can read it. It is unbound again before it next becomes one. The
         // pipeline objects belong to the same device as the context.
@@ -1197,23 +1325,33 @@ impl DirectXResources {
             depth_stencil_view,
             backdrop: None,
             layers: Vec::new(),
+            blur: None,
             viewport,
         })
     }
 
-    /// Bind the window's target, or the layer of the group at `group_depth`, for
-    /// a new segment.
-    fn bind_target(&self, context: &ID3D11DeviceContext, group_depth: usize) -> Result<()> {
-        let view = match group_depth.checked_sub(1) {
-            None => &self.render_target_view,
+    /// The window's target, or the layer of the group at `group_depth`.
+    fn target(
+        &self,
+        group_depth: usize,
+    ) -> Result<(&ID3D11Texture2D, &Option<ID3D11RenderTargetView>)> {
+        Ok(match group_depth.checked_sub(1) {
+            None => (
+                self.render_target
+                    .as_ref()
+                    .context("render target missing")?,
+                &self.render_target_view,
+            ),
             Some(layer) => {
-                &self
-                    .layers
-                    .get(layer)
-                    .context("group layer missing")?
-                    .target
+                let layer = self.layers.get(layer).context("group layer missing")?;
+                (&layer.color.texture, &layer.target)
             }
-        };
+        })
+    }
+
+    /// Bind the target of the group at `group_depth` for a new segment.
+    fn bind_target(&self, context: &ID3D11DeviceContext, group_depth: usize) -> Result<()> {
+        let (_, view) = self.target(group_depth)?;
         let depth = self
             .depth_stencil_view
             .as_ref()
@@ -1233,41 +1371,20 @@ impl DirectXResources {
     /// least one.
     fn begin_group(&mut self, devices: &DirectXRendererDevices, group_depth: usize) -> Result<()> {
         while self.layers.len() < group_depth {
-            let target = self
+            let window_target = self
                 .render_target
                 .as_ref()
                 .context("render target missing")?;
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: The output descriptor is writable and the target is live.
-            unsafe { target.GetDesc(&mut desc) };
-            desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-            desc.MiscFlags = 0;
-            let mut texture = None;
-            // SAFETY: The descriptor matches the render target's dimensions and
-            // format. No initial data is read and the output slot is writable.
-            unsafe {
-                devices
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?
-            };
-            let texture = texture.context("creating group layer")?;
+            let color = BackdropTexture::new(&devices.device, window_target)?;
             let mut target = None;
-            let mut view = None;
-            // SAFETY: The matching device owns a texture with a typed color
-            // format and both bind flags, so the default views cover all of it.
+            // SAFETY: The typed layer texture supports render target binding
+            // and the default view covers its single mip level.
             unsafe {
                 devices
                     .device
-                    .CreateRenderTargetView(&texture, None, Some(&mut target))?;
-                devices
-                    .device
-                    .CreateShaderResourceView(&texture, None, Some(&mut view))?;
-            }
-            self.layers.push(LayerTexture {
-                texture,
-                target,
-                view: view.context("creating group layer shader resource view")?,
-            });
+                    .CreateRenderTargetView(&color.texture, None, Some(&mut target))?
+            };
+            self.layers.push(LayerTexture { color, target });
         }
         let layer = group_depth
             .checked_sub(1)
@@ -1290,52 +1407,21 @@ impl DirectXResources {
         devices: &DirectXRendererDevices,
         group_depth: usize,
     ) -> Result<&ID3D11ShaderResourceView> {
+        if self.backdrop.is_none() {
+            // The window's target and every layer share one description.
+            let window_target = self
+                .render_target
+                .as_ref()
+                .context("render target missing")?;
+            self.backdrop = Some(BackdropTexture::new(&devices.device, window_target)?);
+        }
+        let backdrop = self.backdrop.as_ref().context("backdrop missing")?;
         // A backdrop inside a group sees only the group's layer.
-        let (target, target_view) = match group_depth.checked_sub(1) {
-            None => (
-                self.render_target
-                    .as_ref()
-                    .context("render target missing")?,
-                &self.render_target_view,
-            ),
-            Some(layer) => {
-                let layer = self.layers.get(layer).context("group layer missing")?;
-                (&layer.texture, &layer.target)
-            }
-        };
+        let (target, target_view) = self.target(group_depth)?;
         let depth = self
             .depth_stencil_view
             .as_ref()
             .context("depth view missing")?;
-        if self.backdrop.is_none() {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            // SAFETY: The output descriptor is writable and the target is live.
-            unsafe { target.GetDesc(&mut desc) };
-            desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
-            desc.MiscFlags = 0;
-            let mut texture = None;
-            // SAFETY: The descriptor matches the source dimensions and format.
-            // No initial data is read and the output slot is writable.
-            unsafe {
-                devices
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?
-            };
-            let texture = texture.context("creating backdrop texture")?;
-            let mut view = None;
-            // SAFETY: The matching device owns a shader-readable texture with
-            // a typed color format, so the default view covers the whole texture.
-            unsafe {
-                devices
-                    .device
-                    .CreateShaderResourceView(&texture, None, Some(&mut view))?
-            };
-            self.backdrop = Some(BackdropTexture {
-                texture,
-                view: view.context("creating backdrop shader resource view")?,
-            });
-        }
-        let backdrop = self.backdrop.as_ref().context("backdrop missing")?;
         let context = &devices.device_context;
         // SAFETY: Both resources are separate, unmapped, and match in size and
         // format. The immediate context orders the copy after all prior draws.
@@ -1370,6 +1456,7 @@ impl DirectXResources {
         self.depth_stencil_view = depth_stencil_view;
         self.backdrop = None;
         self.layers.clear();
+        self.blur = None;
         self.viewport = viewport;
         Ok(())
     }
@@ -2259,6 +2346,7 @@ pub(crate) mod shader_resources {
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
     pub(crate) enum ShaderModule {
+        BackdropBlur,
         Quad,
         OpaqueQuad,
         Shadow,
@@ -2285,6 +2373,12 @@ pub(crate) mod shader_resources {
 
     pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
         let bytes: &'static [u8] = match (module, stage) {
+            (ShaderModule::BackdropBlur, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_vs")
+            }
+            (ShaderModule::BackdropBlur, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_ps")
+            }
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),

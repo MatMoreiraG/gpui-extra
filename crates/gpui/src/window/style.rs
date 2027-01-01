@@ -1,6 +1,8 @@
 #[cfg(debug_assertions)]
 use crate::BorderStyle;
-use crate::{App, Bounds, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad};
+use crate::{
+    App, Bounds, Corners, Edges, Fill, Hsla, Pixels, Style, Window, color::BackgroundTag, quad,
+};
 
 /// Use this struct for interfacing with the 'debug_below' styling from your own elements.
 /// If a parent element has this style set on it, then this struct will be set as a global in
@@ -20,14 +22,29 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
-        window.paint_opacity_group(self.group_opacity.unwrap_or(1.0), |window| {
-            self.paint_in_group(bounds, window, cx, continuation)
+        let corner_radii = self
+            .corner_radii
+            .to_pixels(window.rem_size())
+            .clamp_radii_for_quad_size(bounds.size);
+        let group_opacity = self.group_opacity.unwrap_or(1.0);
+
+        // The element's own blur filters what is behind it, so it goes before the
+        // group's empty layer. As with CSS `opacity`, it still fades with the group.
+        if self.backdrop_blur.0 > 0. && group_opacity > 0. {
+            window.with_element_opacity(Some(group_opacity.min(1.)), |window| {
+                window.paint_backdrop_blur(bounds, corner_radii, self.backdrop_blur)
+            });
+        }
+
+        window.paint_opacity_group(group_opacity, |window| {
+            self.paint_in_group(bounds, corner_radii, window, cx, continuation)
         });
     }
 
     fn paint_in_group(
         &self,
         bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
         window: &mut Window,
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
@@ -37,16 +54,12 @@ impl Style {
             cx.set_global(DebugBelow)
         }
 
+        let rem_size = window.rem_size();
+
         #[cfg(debug_assertions)]
         if self.debug || cx.has_global::<DebugBelow>() {
             window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
         }
-
-        let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 

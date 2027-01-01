@@ -61,6 +61,43 @@ float quad_sdf_impl(float2 center_to_point, float corner_radius);
 float4 over(float4 below, float4 above);
 float radians(float degrees);
 
+// Matches BackdropBlur::shader_passes. Only the output is clipped to the shape.
+struct BlurParams {
+  Bounds_ScaledPixels bounds;
+  float4 clip;
+  Corners_ScaledPixels corners;
+  float4 filter_params;
+  float4 taps[96];
+};
+
+fragment float4 backdrop_blur_fragment(
+    float4 position [[position]], constant BlurParams &blur [[buffer(0)]],
+    texture2d<float> input_color [[texture(0)]],
+    texture2d<float, access::read> original [[texture(1)]]) {
+  constexpr sampler linear_clamp(coord::normalized, address::clamp_to_edge, filter::linear);
+  float2 p = position.xy;
+  bool vertical = blur.filter_params.w != 0.0f;
+  float4 source = vertical ? original.read(uint2(p)) : float4(0.0f);
+  if (any(p < blur.clip.xy) || any(p >= blur.clip.zw)) {
+    return source;
+  }
+  float2 texel = 1.0f / float2(input_color.get_width(), input_color.get_height());
+  float2 uv = p * texel;
+  float4 color = input_color.sample(linear_clamp, uv, level(0.0f));
+  for (uint i = 0; i < uint(blur.filter_params.y); ++i) {
+    float4 tap = blur.taps[i];
+    float2 offset = tap.xy * texel;
+    color += tap.z * (input_color.sample(linear_clamp, uv - offset, level(0.0f)) +
+                      input_color.sample(linear_clamp, uv + offset, level(0.0f)));
+  }
+  color *= blur.filter_params.x;
+  if (vertical) {
+    float coverage = saturate(0.5f - quad_sdf(p, blur.bounds, blur.corners));
+    return mix(source, color, blur.filter_params.z * coverage);
+  }
+  return color;
+}
+
 struct PreparedBackground {
   float4 color0 [[flat]];
   float4 color1 [[flat]];

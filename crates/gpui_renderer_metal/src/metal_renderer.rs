@@ -124,6 +124,8 @@ struct BackdropTargets {
     textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     composite_pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    scratch: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
 impl BackdropTargets {
@@ -153,15 +155,18 @@ impl BackdropTargets {
     fn prepare(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
         target: &ProtocolObject<dyn MTLTexture>,
+        scene: &Scene,
         texture_count: usize,
     ) -> Result<()> {
         if self.textures.first().is_some_and(|texture| {
             texture.width() != target.width() || texture.height() != target.height()
         }) {
             self.textures.clear();
+            self.scratch = None;
         }
-        while self.textures.len() < texture_count {
+        let allocate = || {
             let descriptor = MTLTextureDescriptor::new();
             // SAFETY: These are the dimensions of a valid render target on this device.
             unsafe {
@@ -171,25 +176,57 @@ impl BackdropTargets {
             descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
             descriptor.setStorageMode(MTLStorageMode::Private);
-            self.textures.push(
-                device
-                    .newTextureWithDescriptor(&descriptor)
-                    .context("allocating backdrop texture")?,
-            );
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating backdrop texture")
+        };
+        while self.textures.len() < texture_count {
+            self.textures.push(allocate()?);
+        }
+        if scene
+            .segments()
+            .any(|segment| matches!(segment.boundary, Some(RenderPassBoundary::BackdropBlur(_))))
+        {
+            if self.scratch.is_none() {
+                self.scratch = Some(allocate()?);
+            }
+            if self.blur_pipeline.is_none() {
+                self.blur_pipeline = Some(build_pipeline_state(
+                    device,
+                    library,
+                    "backdrop_blur",
+                    "backdrop_vertex",
+                    "backdrop_blur_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                    None,
+                )?);
+            }
         }
         Ok(())
     }
 
-    /// Composite the previous pass at full size with blending and depth writes
-    /// disabled. The encoder is fresh and no opaque quads have been submitted.
+    /// Leave the final encoder open for the segment's opaque prepass. `source`
+    /// is what the boundary reads, as [`Scene::plan_targets`] says, and `begin`
+    /// starts a pass with the given load action and clear alpha.
     fn apply_boundary(
         &self,
         boundary: RenderPassBoundary,
-        source: &ProtocolObject<dyn MTLTexture>,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    ) {
+        source: Option<&ProtocolObject<dyn MTLTexture>>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        group_opacity: f32,
+        begin: impl Fn(
+            &ProtocolObject<dyn MTLTexture>,
+            MTLLoadAction,
+            f64,
+        ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+        // Everything fallible is resolved before an encoder exists, which has to
+        // be ended once it does.
         match boundary {
             RenderPassBoundary::Backdrop => {
+                let source = source.context("missing backdrop source")?;
+                // The copy overwrites every pixel.
+                let encoder = begin(target, MTLLoadAction::Clear, 0.)?;
                 encoder.setRenderPipelineState(&self.pipeline);
                 // SAFETY: The fragment shader reads the previous segment at slot
                 // zero. Metal retains it, and the vertex shader uses no buffers.
@@ -201,9 +238,56 @@ impl BackdropTargets {
                         3,
                     );
                 }
+                Ok(encoder)
             }
-            // The pass itself clears a new layer or composites a finished one.
-            RenderPassBoundary::BeginGroup { opacity: _ } | RenderPassBoundary::EndGroup => {}
+            RenderPassBoundary::BackdropBlur(blur) => {
+                let source = source.context("missing backdrop source")?;
+                let scratch = self.scratch.as_deref().context("missing blur texture")?;
+                let pipeline = self
+                    .blur_pipeline
+                    .as_deref()
+                    .context("missing blur pipeline")?;
+                let draw = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                            input: &ProtocolObject<dyn MTLTexture>,
+                            params: &gpui::BackdropBlurPass| {
+                    encoder.setRenderPipelineState(pipeline);
+                    // SAFETY: Metal copies the 1600 bytes matching BlurParams.
+                    // Both inputs are live, distinct from the render target,
+                    // and the full-screen triangle needs no vertex buffers.
+                    unsafe {
+                        encoder.setFragmentBytes_length_atIndex(
+                            ptr::NonNull::from(params).cast(),
+                            mem::size_of_val(params),
+                            0,
+                        );
+                        encoder.setFragmentTexture_atIndex(Some(input), 0);
+                        encoder.setFragmentTexture_atIndex(Some(source), 1);
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            3,
+                        );
+                    }
+                };
+                let [horizontal, vertical] = blur.shader_passes();
+                // Both passes overwrite every pixel.
+                let first = begin(scratch, MTLLoadAction::Clear, 0.)?;
+                draw(&first, source, &horizontal);
+                first.endEncoding();
+                let second = begin(target, MTLLoadAction::Clear, 0.)?;
+                draw(&second, scratch, &vertical);
+                Ok(second)
+            }
+            // A group starts on an empty layer.
+            RenderPassBoundary::BeginGroup { opacity: _ } => {
+                begin(target, MTLLoadAction::Clear, 0.)
+            }
+            RenderPassBoundary::EndGroup => {
+                let layer = source.context("missing group layer")?;
+                let encoder = begin(target, MTLLoadAction::Load, 0.)?;
+                self.composite(layer, group_opacity, &encoder);
+                Ok(encoder)
+            }
         }
     }
 }
@@ -839,6 +923,8 @@ impl MetalRenderer {
             if self.backdrop.is_none() {
                 self.backdrop = Some(BackdropTargets {
                     textures: Vec::new(),
+                    blur_pipeline: None,
+                    scratch: None,
                     pipeline: build_pipeline_state(
                         &self.device,
                         &self.library,
@@ -862,7 +948,13 @@ impl MetalRenderer {
             self.backdrop
                 .as_mut()
                 .context("missing backdrop")?
-                .prepare(&self.device, texture, plan.texture_count)?;
+                .prepare(
+                    &self.device,
+                    &self.library,
+                    texture,
+                    scene,
+                    plan.texture_count,
+                )?;
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
         let mut path_tile_cursor = 0;
@@ -879,47 +971,39 @@ impl MetalRenderer {
                     Some(index) => backdrop_texture(index)?,
                     None => texture,
                 };
-                // Resolved before the encoder exists, which has to be ended once it does.
-                let input = match targets.source {
-                    Some(index) => Some((
-                        self.backdrop.as_ref().context("missing backdrop")?,
-                        backdrop_texture(index)?,
-                    )),
-                    None => None,
+                let begin = |target: &ProtocolObject<dyn MTLTexture>,
+                             load_action: MTLLoadAction,
+                             clear_alpha: f64| {
+                    new_command_encoder_for_texture(
+                        &command_buffer,
+                        target,
+                        &depth_texture,
+                        viewport_size,
+                        load_action,
+                        MTLClearColor {
+                            red: 0.,
+                            green: 0.,
+                            blue: 0.,
+                            alpha: clear_alpha,
+                        },
+                    )
                 };
-                let (load_action, clear_alpha) = match segment.boundary {
-                    None | Some(RenderPassBoundary::Backdrop) => (MTLLoadAction::Clear, alpha),
-                    // A group starts on an empty layer.
-                    Some(RenderPassBoundary::BeginGroup { opacity: _ }) => {
-                        (MTLLoadAction::Clear, 0.)
-                    }
-                    Some(RenderPassBoundary::EndGroup) => (MTLLoadAction::Load, 0.),
-                };
-                let command_encoder = new_command_encoder_for_texture(
-                    &command_buffer,
-                    target,
-                    &depth_texture,
-                    viewport_size,
-                    load_action,
-                    MTLClearColor {
-                        red: 0.,
-                        green: 0.,
-                        blue: 0.,
-                        alpha: clear_alpha,
-                    },
-                )?;
-                if let Some((backdrop, source)) = input {
-                    match segment.boundary {
-                        Some(RenderPassBoundary::EndGroup) => {
-                            backdrop.composite(source, segment.group_opacity, &command_encoder)
-                        }
-                        Some(boundary) => {
-                            backdrop.apply_boundary(boundary, source, &command_encoder)
-                        }
-                        None => {}
+                match segment.boundary {
+                    None => begin(target, MTLLoadAction::Clear, alpha)?,
+                    Some(boundary) => {
+                        let source = targets.source.map(backdrop_texture).transpose()?;
+                        self.backdrop
+                            .as_ref()
+                            .context("missing backdrop")?
+                            .apply_boundary(
+                                boundary,
+                                source.map(|source| &**source),
+                                target,
+                                segment.group_opacity,
+                                begin,
+                            )?
                     }
                 }
-                command_encoder
             };
             // SAFETY: Metal copies both values, which match every vertex shader's
             // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.

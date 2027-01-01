@@ -1507,3 +1507,46 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     return color * (input.opacity * mask_alpha * saturate(0.5 - distance));
 }
+
+// Matches BackdropBlur::shader_passes. Clip only the output to the shape.
+cbuffer BlurParams : register(b2) {
+    Bounds blur_bounds;
+    float4 blur_clip;
+    Corners blur_corners;
+    float4 blur_kernel;
+    float4 blur_taps[96];
+};
+
+// t4 holds the rounded clips for the whole frame.
+Texture2D<float4> blur_input : register(t5);
+Texture2D<float4> blur_original : register(t6);
+
+float4 backdrop_blur_vertex(uint vertex_id : SV_VertexID) : SV_Position {
+    float2 corner = float2((vertex_id << 1u) & 2u, vertex_id & 2u);
+    return float4(corner * 2.0 - 1.0, 0.0, 1.0);
+}
+
+float4 backdrop_blur_fragment(float4 position : SV_Position) : SV_Target {
+    float2 p = position.xy;
+    bool vertical = blur_kernel.w != 0.0;
+    float4 source = vertical ? blur_original.Load(int3(p, 0)) : float4(0, 0, 0, 0);
+    if (any(p < blur_clip.xy) || any(p >= blur_clip.zw)) {
+        return source;
+    }
+    float2 texel = 1.0 / global_viewport_size;
+    float2 uv = p * texel;
+    float4 color = blur_input.SampleLevel(s_sprite, uv, 0);
+    [loop]
+    for (uint i = 0; i < uint(blur_kernel.y); ++i) {
+        float4 tap = blur_taps[i];
+        float2 offset = tap.xy * texel;
+        color += tap.z * (blur_input.SampleLevel(s_sprite, uv - offset, 0)
+                        + blur_input.SampleLevel(s_sprite, uv + offset, 0));
+    }
+    color *= blur_kernel.x;
+    if (vertical) {
+        float coverage = saturate(0.5 - quad_sdf(p, blur_bounds, blur_corners));
+        return lerp(source, color, blur_kernel.z * coverage);
+    }
+    return color;
+}

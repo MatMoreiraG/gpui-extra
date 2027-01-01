@@ -296,6 +296,9 @@ pub struct Style {
     #[refineable]
     pub corner_radii: Corners<AbsoluteLength>,
 
+    /// Standard deviation of the Gaussian blur applied behind this element.
+    pub backdrop_blur: Pixels,
+
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
@@ -340,6 +343,7 @@ impl StyleRefinement {
         let mut other = self.clone();
         other.background = None;
         other.border_color = None;
+        other.backdrop_blur = None;
         other.box_shadow = None;
         other.mouse_cursor = None;
         other.is_empty()
@@ -766,6 +770,7 @@ impl Default for Style {
             border_color: None,
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
+            backdrop_blur: Default::default(),
             box_shadow: Default::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
