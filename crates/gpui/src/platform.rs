@@ -3604,6 +3604,14 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// A cursor indicating that help is available
+    /// corresponds to the CSS cursor value `help`
+    Help,
+
+    /// A cursor indicating that an item can be moved
+    /// corresponds to the CSS cursor value `move`
+    Move,
 }
 
 /// A clipboard provided by the operating system.

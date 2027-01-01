@@ -95,14 +95,16 @@ pub(crate) unsafe fn set_window_long(
 
 pub(crate) fn load_cursor(style: CursorStyle) -> windows::core::Result<HCURSOR> {
     let name = match style {
-        CursorStyle::Arrow
-        | CursorStyle::ClosedHand
-        | CursorStyle::OpenHand
-        | CursorStyle::DragCopy
-        | CursorStyle::ContextualMenu => IDC_ARROW,
+        CursorStyle::Arrow | CursorStyle::DragCopy | CursorStyle::ContextualMenu => IDC_ARROW,
+        CursorStyle::Help => IDC_HELP,
+        CursorStyle::Move => IDC_SIZEALL,
         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => IDC_IBEAM,
         CursorStyle::Crosshair => IDC_CROSS,
-        CursorStyle::PointingHand | CursorStyle::DragLink => IDC_HAND,
+        // Win32 only provides a pointing hand for all three hand styles.
+        CursorStyle::OpenHand
+        | CursorStyle::ClosedHand
+        | CursorStyle::PointingHand
+        | CursorStyle::DragLink => IDC_HAND,
         CursorStyle::ResizeLeft
         | CursorStyle::ResizeRight
         | CursorStyle::ResizeLeftRight
