@@ -309,6 +309,9 @@ pub struct Style {
     /// The opacity of this element
     pub opacity: Option<f32>,
 
+    /// The opacity of this element and its children composited as one group
+    pub group_opacity: Option<f32>,
+
     /// The grid columns of this element
     /// Roughly equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<GridTemplate>,
@@ -767,6 +770,7 @@ impl Default for Style {
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
+            group_opacity: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

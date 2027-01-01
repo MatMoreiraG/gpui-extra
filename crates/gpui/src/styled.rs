@@ -771,6 +771,17 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the opacity of this element and its children as one group, like CSS
+    /// `opacity`: overlapping children don't show through each other.
+    ///
+    /// [`Self::opacity`] fades each thing painted on its own, which is cheaper.
+    /// A group is painted into a layer of its own and composited once. See
+    /// [`Window::paint_opacity_group`](crate::Window::paint_opacity_group).
+    fn group_opacity(mut self, opacity: f32) -> Self {
+        self.style().group_opacity = Some(opacity);
+        self
+    }
+
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {

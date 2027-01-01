@@ -5139,8 +5139,11 @@ impl Window {
         self.rendered_frame.active_deferred_draws.push(draw_id);
     }
 
-    /// Ends the current render pass here, including inside a cached view or layer.
-    /// The next pass can sample everything painted so far. Call only during paint.
+    /// Applies `boundary` between what was painted and what is painted next,
+    /// including inside a cached view or layer. After
+    /// [`RenderPassBoundary::Backdrop`](crate::RenderPassBoundary::Backdrop), the
+    /// next pass can sample everything painted so far. For opacity groups, use
+    /// [`Self::paint_opacity_group`]. Call only during paint.
     pub fn paint_render_pass_boundary(&mut self, boundary: crate::RenderPassBoundary) {
         self.invalidator.debug_assert_paint();
         let frame = &mut self.rendered_frame;
@@ -5149,6 +5152,30 @@ impl Window {
         } else {
             frame.records.insert_render_pass_boundary(boundary);
         }
+    }
+
+    /// Paints everything `f` paints as one group: into a transparent layer of its
+    /// own, which is then composited once with `opacity`, like CSS `opacity`.
+    /// Overlapping content in the group doesn't show through itself.
+    ///
+    /// Groups nest. At an opacity of 1 or more no layer is used, and at 0 or
+    /// less nothing is painted, though `f` still runs. A
+    /// [backdrop boundary](Self::paint_render_pass_boundary) inside the group
+    /// sees only the group's layer, and text in a layer is antialiased in
+    /// grayscale. Native views are not faded, and [deferred
+    /// elements](Self::defer_draw) paint outside the group.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_opacity_group<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.invalidator.debug_assert_paint();
+
+        if opacity >= 1.0 {
+            return f(self);
+        }
+        self.paint_render_pass_boundary(crate::RenderPassBoundary::BeginGroup { opacity });
+        let result = f(self);
+        self.paint_render_pass_boundary(crate::RenderPassBoundary::EndGroup);
+        result
     }
 
     /// Creates a new painting layer. A "layer" is a batch of geometry that are
@@ -12547,6 +12574,62 @@ mod tests {
                     window.rendered_frame.scene.quads.len(),
                     usize::from(!hidden)
                 );
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn group_opacity_wraps_a_cached_view_as_the_opacity_changes(cx: &mut TestAppContext) {
+        struct Root {
+            opacity: f32,
+            child: Entity<CachedControl>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().group_opacity(self.opacity).child(
+                    self.child
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, cx| Root {
+            opacity: 0.5,
+            child: cx.new(|_| CachedControl),
+        });
+        // Only the root is notified, so the child is replayed after its first draw.
+        for (opacity, depths, quads) in [
+            (0.5, vec![0, 1, 0], 1),
+            (0., vec![0], 0),
+            (1., vec![0], 1),
+            (0.25, vec![0, 1, 0], 1),
+        ] {
+            window
+                .update(cx, |root, _, cx| {
+                    root.opacity = opacity;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx);
+                let scene = &window.rendered_frame.scene;
+                let segments = scene.segments().collect::<Vec<_>>();
+                assert_eq!(
+                    segments
+                        .iter()
+                        .map(|segment| segment.group_depth)
+                        .collect::<Vec<_>>(),
+                    depths,
+                    "opacity {opacity}"
+                );
+                assert_eq!(scene.quads.len(), quads, "opacity {opacity}");
+                if let [_, group, composite] = segments.as_slice() {
+                    assert_eq!(group.quads(), 0..quads);
+                    assert_eq!(composite.group_opacity, opacity);
+                }
             })
             .unwrap();
         }

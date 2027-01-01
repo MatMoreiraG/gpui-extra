@@ -26,7 +26,10 @@ use windows::{
     Win32::{
         Foundation::HWND,
         Graphics::{
-            Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+            Direct3D::{
+                D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
                 D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND, D3D11_BLEND_DESC,
@@ -146,6 +149,8 @@ struct DirectXResources {
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
     backdrop: Option<BackdropTexture>,
+    /// One layer for each depth of opacity groups reached so far.
+    layers: Vec<LayerTexture>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -154,6 +159,19 @@ struct DirectXResources {
 struct BackdropTexture {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
+}
+
+struct LayerTexture {
+    texture: ID3D11Texture2D,
+    target: Option<ID3D11RenderTargetView>,
+    view: ID3D11ShaderResourceView,
+}
+
+/// Shaders for a draw that has no instance buffer of its own.
+struct ShaderPair {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+    blend_state: ID3D11BlendState,
 }
 
 struct DirectXRenderPipelines {
@@ -167,7 +185,11 @@ struct DirectXRenderPipelines {
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
+    /// Subpixel glyphs drawn in grayscale, for opacity group layers.
+    layer_subpixel_sprites: ShaderPair,
     poly_sprites: PipelineState<PolychromeSprite>,
+    composite: ShaderPair,
+    composite_depth_state: ID3D11DepthStencilState,
 }
 
 struct DirectXGlobalElements {
@@ -528,7 +550,13 @@ impl D3D11Renderer {
                     RenderPassBoundary::Backdrop => {
                         // The destination already contains the accumulated color.
                         // Effects can now bind the returned SRV without aliasing it.
-                        resources.capture_backdrop(devices)?;
+                        resources.capture_backdrop(devices, segment.group_depth)?;
+                    }
+                    RenderPassBoundary::BeginGroup { opacity: _ } => {
+                        resources.begin_group(devices, segment.group_depth)?;
+                    }
+                    RenderPassBoundary::EndGroup => {
+                        self.composite_group(segment.group_depth, segment.group_opacity)?;
                     }
                 }
             }
@@ -578,9 +606,13 @@ impl D3D11Renderer {
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                         self.draw_monochrome_sprites(texture_id, range.start, range.len())
                     }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                    }
+                    PrimitiveBatch::SubpixelSprites { texture_id, range } => self
+                        .draw_subpixel_sprites(
+                            texture_id,
+                            range.start,
+                            range.len(),
+                            segment.group_depth,
+                        ),
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                         self.draw_polychrome_sprites(texture_id, range.start, range.len())
                     }
@@ -975,6 +1007,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        group_depth: usize,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -983,7 +1016,17 @@ impl D3D11Renderer {
         let Some(texture_view) = self.atlas.get_texture_view(texture_id) else {
             return Ok(());
         };
-        self.pipelines.subpixel_sprites.draw_range_with_texture(
+        let sprites = &self.pipelines.subpixel_sprites;
+        // Subpixel blending writes no alpha, which a layer needs.
+        let (fragment, blend_state) = if group_depth == 0 {
+            (&sprites.fragment, &sprites.blend_state)
+        } else {
+            let layer = &self.pipelines.layer_subpixel_sprites;
+            (&layer.fragment, &layer.blend_state)
+        };
+        sprites.draw_range_with_shaders(
+            fragment,
+            blend_state,
             &devices.device_context,
             &texture_view,
             self.globals
@@ -994,6 +1037,43 @@ impl D3D11Renderer {
             start as u32,
             len as u32,
         )
+    }
+
+    /// Composite the layer of the group that just ended, which was one level
+    /// deeper than `group_depth`, onto its parent.
+    fn composite_group(&self, group_depth: usize, opacity: f32) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let context = &devices.device_context;
+        resources.bind_target(context, group_depth)?;
+        let layer = resources
+            .layers
+            .get(group_depth)
+            .context("group layer missing")?;
+        update_batch_start(
+            context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            opacity.to_bits(),
+        )?;
+        let shaders = &self.pipelines.composite;
+        let view = Some(layer.view.clone());
+        // SAFETY: The layer is not bound as a render target, so the pixel shader
+        // can read it. It is unbound again before it next becomes one. The
+        // pipeline objects belong to the same device as the context.
+        unsafe {
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&shaders.vertex, None);
+            context.PSSetShader(&shaders.fragment, None);
+            context.OMSetBlendState(&shaders.blend_state, None, 0xFFFFFFFF);
+            context.OMSetDepthStencilState(&self.pipelines.composite_depth_state, 0);
+            context.PSSetShaderResources(0, Some(slice::from_ref(&view)));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
     }
 
     fn draw_polychrome_sprites(
@@ -1116,8 +1196,91 @@ impl DirectXResources {
             depth_stencil_texture,
             depth_stencil_view,
             backdrop: None,
+            layers: Vec::new(),
             viewport,
         })
+    }
+
+    /// Bind the window's target, or the layer of the group at `group_depth`, for
+    /// a new segment.
+    fn bind_target(&self, context: &ID3D11DeviceContext, group_depth: usize) -> Result<()> {
+        let view = match group_depth.checked_sub(1) {
+            None => &self.render_target_view,
+            Some(layer) => {
+                &self
+                    .layers
+                    .get(layer)
+                    .context("group layer missing")?
+                    .target
+            }
+        };
+        let depth = self
+            .depth_stencil_view
+            .as_ref()
+            .context("depth view missing")?;
+        // SAFETY: Both views are live, match in size, and belong to the
+        // context's device.
+        unsafe {
+            context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0, 0.0, 0);
+            context.OMSetRenderTargets(Some(slice::from_ref(view)), Some(depth));
+            // The previous batch may have collapsed the viewport depth range.
+            context.RSSetViewports(Some(slice::from_ref(&self.viewport)));
+        }
+        Ok(())
+    }
+
+    /// Bind an empty layer for the group starting at `group_depth`, which is at
+    /// least one.
+    fn begin_group(&mut self, devices: &DirectXRendererDevices, group_depth: usize) -> Result<()> {
+        while self.layers.len() < group_depth {
+            let target = self
+                .render_target
+                .as_ref()
+                .context("render target missing")?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: The output descriptor is writable and the target is live.
+            unsafe { target.GetDesc(&mut desc) };
+            desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+            desc.MiscFlags = 0;
+            let mut texture = None;
+            // SAFETY: The descriptor matches the render target's dimensions and
+            // format. No initial data is read and the output slot is writable.
+            unsafe {
+                devices
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))?
+            };
+            let texture = texture.context("creating group layer")?;
+            let mut target = None;
+            let mut view = None;
+            // SAFETY: The matching device owns a texture with a typed color
+            // format and both bind flags, so the default views cover all of it.
+            unsafe {
+                devices
+                    .device
+                    .CreateRenderTargetView(&texture, None, Some(&mut target))?;
+                devices
+                    .device
+                    .CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            }
+            self.layers.push(LayerTexture {
+                texture,
+                target,
+                view: view.context("creating group layer shader resource view")?,
+            });
+        }
+        let layer = group_depth
+            .checked_sub(1)
+            .and_then(|layer| self.layers.get(layer))
+            .context("group layer missing")?;
+        let target = layer.target.as_ref().context("group layer view missing")?;
+        // SAFETY: The view is live and belongs to the context's device.
+        unsafe {
+            devices
+                .device_context
+                .ClearRenderTargetView(target, &[0.0; 4])
+        };
+        self.bind_target(&devices.device_context, group_depth)
     }
 
     /// Snapshot before starting the next segment. The view is valid until the
@@ -1125,11 +1288,21 @@ impl DirectXResources {
     fn capture_backdrop(
         &mut self,
         devices: &DirectXRendererDevices,
+        group_depth: usize,
     ) -> Result<&ID3D11ShaderResourceView> {
-        let target = self
-            .render_target
-            .as_ref()
-            .context("render target missing")?;
+        // A backdrop inside a group sees only the group's layer.
+        let (target, target_view) = match group_depth.checked_sub(1) {
+            None => (
+                self.render_target
+                    .as_ref()
+                    .context("render target missing")?,
+                &self.render_target_view,
+            ),
+            Some(layer) => {
+                let layer = self.layers.get(layer).context("group layer missing")?;
+                (&layer.texture, &layer.target)
+            }
+        };
         let depth = self
             .depth_stencil_view
             .as_ref()
@@ -1170,8 +1343,7 @@ impl DirectXResources {
             context.OMSetRenderTargets(None, None);
             context.CopyResource(&backdrop.texture, target);
             context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0, 0.0, 0);
-            context
-                .OMSetRenderTargets(Some(slice::from_ref(&self.render_target_view)), Some(depth));
+            context.OMSetRenderTargets(Some(slice::from_ref(target_view)), Some(depth));
             // The previous batch may have collapsed the viewport depth range.
             context.RSSetViewports(Some(slice::from_ref(&self.viewport)));
         }
@@ -1197,6 +1369,7 @@ impl DirectXResources {
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.backdrop = None;
+        self.layers.clear();
         self.viewport = viewport;
         Ok(())
     }
@@ -1256,6 +1429,18 @@ impl DirectXRenderPipelines {
             create_blend_state(device, D3D11_BLEND_ONE)?,
         )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
+        let layer_subpixel_sprites = ShaderPair::new(
+            device,
+            ShaderModule::LayerSubpixelSprite,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
+        )?;
+        let composite = ShaderPair::new(
+            device,
+            ShaderModule::Composite,
+            create_blend_state(device, D3D11_BLEND_ONE)?,
+        )?;
+        let composite_depth_state =
+            create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?;
 
         Ok(Self {
             shadow_pipeline,
@@ -1268,7 +1453,30 @@ impl DirectXRenderPipelines {
             underline_pipeline,
             mono_sprites,
             subpixel_sprites,
+            layer_subpixel_sprites,
             poly_sprites,
+            composite,
+            composite_depth_state,
+        })
+    }
+}
+
+impl ShaderPair {
+    fn new(
+        device: &ID3D11Device,
+        shader_module: ShaderModule,
+        blend_state: ID3D11BlendState,
+    ) -> Result<Self> {
+        Ok(Self {
+            vertex: create_vertex_shader(
+                device,
+                shader_bytes(shader_module, ShaderStage::Vertex)?,
+            )?,
+            fragment: create_fragment_shader(
+                device,
+                shader_bytes(shader_module, ShaderStage::Fragment)?,
+            )?,
+            blend_state,
         })
     }
 }
@@ -1478,6 +1686,31 @@ impl<T> PipelineState<T> {
         first_instance: u32,
         instance_count: u32,
     ) -> Result<()> {
+        self.draw_range_with_shaders(
+            &self.fragment,
+            &self.blend_state,
+            device_context,
+            texture,
+            batch_params_buffer,
+            sampler,
+            first_instance,
+            instance_count,
+        )
+    }
+
+    /// Like [`Self::draw_range_with_texture`], with another pixel shader and
+    /// blend state over the same instances.
+    fn draw_range_with_shaders(
+        &self,
+        fragment: &ID3D11PixelShader,
+        blend_state: &ID3D11BlendState,
+        device_context: &ID3D11DeviceContext,
+        texture: &[Option<ID3D11ShaderResourceView>],
+        batch_params_buffer: &ID3D11Buffer,
+        sampler: &[Option<ID3D11SamplerState>],
+        first_instance: u32,
+        instance_count: u32,
+    ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
         set_pipeline_state(
@@ -1485,8 +1718,8 @@ impl<T> PipelineState<T> {
             slice::from_ref(&self.instances.view),
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             &self.vertex,
-            &self.fragment,
-            &self.blend_state,
+            fragment,
+            blend_state,
             &self.depth_stencil_state,
         );
         unsafe {
@@ -2034,6 +2267,8 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        LayerSubpixelSprite,
+        Composite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2078,6 +2313,14 @@ pub(crate) mod shader_resources {
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
             }
+            (ShaderModule::LayerSubpixelSprite, ShaderStage::Vertex) => {
+                compiled_shader!("layer_subpixel_sprite_vs")
+            }
+            (ShaderModule::LayerSubpixelSprite, ShaderStage::Fragment) => {
+                compiled_shader!("layer_subpixel_sprite_ps")
+            }
+            (ShaderModule::Composite, ShaderStage::Vertex) => compiled_shader!("composite_vs"),
+            (ShaderModule::Composite, ShaderStage::Fragment) => compiled_shader!("composite_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

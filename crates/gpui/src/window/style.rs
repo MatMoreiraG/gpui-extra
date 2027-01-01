@@ -20,6 +20,18 @@ impl Style {
         cx: &mut App,
         continuation: impl FnOnce(&mut Window, &mut App),
     ) {
+        window.paint_opacity_group(self.group_opacity.unwrap_or(1.0), |window| {
+            self.paint_in_group(bounds, window, cx, continuation)
+        });
+    }
+
+    fn paint_in_group(
+        &self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+        continuation: impl FnOnce(&mut Window, &mut App),
+    ) {
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.set_global(DebugBelow)

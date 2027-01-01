@@ -16,6 +16,13 @@ fragment float4 backdrop_fragment(float4 position [[position]],
   return source.read(uint2(position.xy));
 }
 
+// An opacity group's layer is premultiplied, so its opacity scales all channels.
+fragment float4 composite_fragment(float4 position [[position]],
+                                   texture2d<float, access::read> layer [[texture(0)]],
+                                   constant float *opacity [[buffer(0)]]) {
+  return layer.read(uint2(position.xy)) * *opacity;
+}
+
 float4 hsla_to_rgba(Hsla hsla);
 float3 srgb_to_linear(float3 color);
 float3 linear_to_srgb(float3 color);

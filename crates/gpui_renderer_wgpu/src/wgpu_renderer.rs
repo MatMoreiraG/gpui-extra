@@ -78,20 +78,108 @@ struct DepthTexture {
     view: wgpu::TextureView,
 }
 
-/// Presentation textures need only support RENDER_ATTACHMENT. Alternate at
-/// most two sampleable targets until the last segment draws to the frame.
+/// Draws an opacity group's layer over the target, scaling all four
+/// premultiplied channels. The opacity arrives as the instance index.
+const COMPOSITE_SHADER: &str = "
+struct Varying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) opacity: f32,
+}
+
+@group(0) @binding(0) var t_layer: texture_2d<f32>;
+
+@vertex
+fn vs_composite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) opacity: u32) -> Varying {
+    let corner = vec2<f32>(f32((vertex_id << 1u) & 2u), f32(vertex_id & 2u));
+    return Varying(vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0), f32(opacity) / 65535.0);
+}
+
+@fragment
+fn fs_composite(input: Varying) -> @location(0) vec4<f32> {
+    return textureLoad(t_layer, vec2<i32>(input.position.xy), 0) * input.opacity;
+}
+";
+
+/// Presentation textures need only support RENDER_ATTACHMENT. Segments that
+/// are sampled later draw into these instead, as [`Scene::plan_targets`] says.
 struct BackdropTargets {
     views: Vec<wgpu::TextureView>,
     blitter: wgpu::util::TextureBlitter,
+    composite: wgpu::RenderPipeline,
 }
 
 impl BackdropTargets {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("composite_shader"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITE_SHADER.into()),
+        });
+        let composite = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("composite"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_composite"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_composite"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            views: Vec::new(),
+            blitter: wgpu::util::TextureBlitter::new(device, format),
+            composite,
+        }
+    }
+
+    /// Composite a finished group's layer as the first draw of a pass.
+    fn composite(
+        &self,
+        device: &wgpu::Device,
+        pass: &mut wgpu::RenderPass<'_>,
+        layer: &wgpu::TextureView,
+        opacity: f32,
+    ) {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("composite_bind_group"),
+            layout: &self.composite.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(layer),
+            }],
+        });
+        let opacity = (opacity * 65535.0).round() as u32;
+        pass.set_pipeline(&self.composite);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, opacity..opacity + 1);
+    }
+
     fn prepare(
         &mut self,
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         size: Size<DevicePixels>,
-        boundaries: usize,
+        texture_count: usize,
     ) {
         let size = wgpu::Extent3d {
             width: size.width.0 as u32,
@@ -105,7 +193,7 @@ impl BackdropTargets {
         {
             self.views.clear();
         }
-        while self.views.len() < boundaries.min(2) {
+        while self.views.len() < texture_count {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("backdrop"),
                 size,
@@ -134,6 +222,8 @@ impl BackdropTargets {
     ) {
         match boundary {
             RenderPassBoundary::Backdrop => self.blitter.copy(device, encoder, source, target),
+            // The pass itself clears a new layer or composites a finished one.
+            RenderPassBoundary::BeginGroup { opacity: _ } | RenderPassBoundary::EndGroup => {}
         }
     }
 }
@@ -192,6 +282,8 @@ struct WgpuPipelines {
     underlines: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
+    /// Subpixel glyphs drawn in grayscale, for opacity group layers.
+    layer_subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
@@ -1075,6 +1167,21 @@ impl WgpuRendererCore {
             None
         };
 
+        let layer_subpixel_sprites = subpixel_shader_module.as_ref().map(|subpixel_module| {
+            create_pipeline(
+                "layer_subpixel_sprites",
+                "vs_mono_sprite",
+                "fs_subpixel_sprite_grayscale",
+                &layouts.globals,
+                &layouts.instances,
+                Some(&layouts.texture),
+                wgpu::PrimitiveTopology::TriangleStrip,
+                &[Some(color_target.clone())],
+                false,
+                subpixel_module,
+            )
+        });
+
         let poly_sprite_target = wgpu::ColorTargetState {
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ..color_target
@@ -1113,6 +1220,7 @@ impl WgpuRendererCore {
             underlines,
             mono_sprites,
             subpixel_sprites,
+            layer_subpixel_sprites,
             poly_sprites,
             surfaces,
             premultiplied_alpha,
@@ -1612,16 +1720,14 @@ impl WgpuRendererCore {
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
         let segments = scene.segments();
+        let plan = scene.plan_targets();
         if segments.len() > 1 {
             let device = &self.resources.device;
             let format = self.target_format;
-            let backdrop = self.backdrop.get_or_insert_with(|| {
-                Box::new(BackdropTargets {
-                    views: Vec::new(),
-                    blitter: wgpu::util::TextureBlitter::new(device, format),
-                })
-            });
-            backdrop.prepare(device, format, size, segments.len() - 1);
+            let backdrop = self
+                .backdrop
+                .get_or_insert_with(|| Box::new(BackdropTargets::new(device, format)));
+            backdrop.prepare(device, format, size, plan.texture_count);
         }
         let depth_view = &self
             .depth_texture
@@ -1641,28 +1747,35 @@ impl WgpuRendererCore {
                 });
 
         let mut path_tile_cursor = 0;
-        for (index, segment) in segments.enumerate() {
-            let target = if segment.is_last {
-                frame_view
-            } else {
-                &self
-                    .backdrop
+        for (segment, targets) in segments.zip(plan.segments) {
+            let texture = |index: usize| {
+                self.backdrop
                     .as_ref()
-                    .context("missing backdrop target")?
-                    .views[index % 2]
+                    .and_then(|backdrop| backdrop.views.get(index))
+                    .context("missing backdrop texture")
             };
-            let load = if let Some(boundary) = segment.boundary {
-                let backdrop = self.backdrop.as_ref().context("missing backdrop source")?;
-                backdrop.apply_boundary(
-                    boundary,
-                    &self.resources.device,
-                    &mut encoder,
-                    &backdrop.views[(index - 1) % 2],
-                    target,
-                );
-                wgpu::LoadOp::Load
-            } else {
-                wgpu::LoadOp::Clear(clear_color)
+            let target = match targets.target {
+                Some(index) => texture(index)?,
+                None => frame_view,
+            };
+            let source = targets.source.map(texture).transpose()?;
+            let load = match segment.boundary {
+                None => wgpu::LoadOp::Clear(clear_color),
+                Some(RenderPassBoundary::BeginGroup { opacity: _ }) => {
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                }
+                Some(RenderPassBoundary::EndGroup) => wgpu::LoadOp::Load,
+                Some(boundary @ RenderPassBoundary::Backdrop) => {
+                    let backdrop = self.backdrop.as_ref().context("missing backdrop")?;
+                    backdrop.apply_boundary(
+                        boundary,
+                        &self.resources.device,
+                        &mut encoder,
+                        source.context("missing backdrop source")?,
+                        target,
+                    );
+                    wgpu::LoadOp::Load
+                }
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("main_pass"),
@@ -1690,6 +1803,17 @@ impl WgpuRendererCore {
             });
             if let Some(queries) = queries.as_deref_mut() {
                 queries.pass_began(&mut pass);
+            }
+            if segment.boundary == Some(RenderPassBoundary::EndGroup) {
+                self.backdrop
+                    .as_ref()
+                    .context("missing backdrop")?
+                    .composite(
+                        &self.resources.device,
+                        &mut pass,
+                        source.context("missing group layer")?,
+                        segment.group_opacity,
+                    );
             }
             pass.set_bind_group(0, &globals_bind_group, &[]);
 
@@ -1769,15 +1893,17 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
+                        let pipelines = &self.resources().pipelines;
+                        // Subpixel blending writes no alpha, which a layer needs.
+                        let subpixel_sprites = if segment.group_depth == 0 {
+                            &pipelines.subpixel_sprites
+                        } else {
+                            &pipelines.layer_subpixel_sprites
+                        };
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
                             texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
+                            subpixel_sprites.as_ref().unwrap_or(&pipelines.mono_sprites),
                             instance_range(range),
                             &mut pass,
                         )?;
@@ -3189,6 +3315,137 @@ mod tests {
         assert_eq!(views[0], source);
         renderer.render_scene(&scene, device_size(16, 17))?;
         assert_ne!(renderer.core.backdrop.as_ref().unwrap().views[0], source);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_pixel(image: &gpui::BgraImage, index: usize, bgr: [u8; 3]) {
+        let actual = image.pixels()[index];
+        assert!(
+            actual
+                .iter()
+                .zip(bgr)
+                .all(|(actual, expected)| actual.abs_diff(expected) <= 1),
+            "pixel {index}: {actual:?}, expected {bgr:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn opacity_groups_composite_their_content_once() -> anyhow::Result<()> {
+        use RenderPassBoundary::{Backdrop, BeginGroup, EndGroup};
+
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(32, 16);
+        let background = solid_quad(0., 0., 32., 16., gpui::white());
+        let mut scene = Scene::default();
+
+        // Overlapping children don't show through each other, with or without
+        // backdrops inside and after the group.
+        for backdrops in [false, true] {
+            scene.clear();
+            scene.insert_primitive(background);
+            scene.insert_render_pass_boundary(BeginGroup { opacity: 0.5 });
+            scene.insert_primitive(solid_quad(0., 0., 16., 16., gpui::red()));
+            if backdrops {
+                scene.insert_render_pass_boundary(Backdrop);
+            }
+            scene.insert_primitive(solid_quad(8., 0., 16., 16., gpui::blue()));
+            scene.insert_render_pass_boundary(EndGroup);
+            if backdrops {
+                scene.insert_render_pass_boundary(Backdrop);
+            }
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size)?;
+            assert_pixel(&image, 4, [127, 127, 255]);
+            assert_pixel(&image, 12, [255, 127, 127]);
+            assert_pixel(&image, 20, [255, 127, 127]);
+            assert_pixel(&image, 28, [255, 255, 255]);
+        }
+
+        // A nested group composites into its parent, which then composites once.
+        scene.clear();
+        scene.insert_primitive(background);
+        scene.insert_render_pass_boundary(BeginGroup { opacity: 0.5 });
+        scene.insert_primitive(solid_quad(0., 0., 32., 16., gpui::red()));
+        scene.insert_render_pass_boundary(BeginGroup { opacity: 0.5 });
+        scene.insert_primitive(solid_quad(16., 0., 16., 16., gpui::blue()));
+        scene.insert_render_pass_boundary(EndGroup);
+        scene.insert_render_pass_boundary(EndGroup);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        assert_pixel(&image, 4, [127, 127, 255]);
+        assert_pixel(&image, 20, [191, 127, 191]);
+
+        // A sibling reusing the layer starts from an empty one, and its content
+        // keeps its rounded clip.
+        scene.clear();
+        scene.insert_primitive(background);
+        scene.insert_render_pass_boundary(BeginGroup { opacity: 0.5 });
+        scene.insert_primitive(solid_quad(0., 0., 32., 16., gpui::red()));
+        scene.insert_render_pass_boundary(EndGroup);
+        scene.insert_render_pass_boundary(BeginGroup { opacity: 0.5 });
+        let mut rounded = solid_quad(16., 0., 16., 16., gpui::blue());
+        rounded.content_mask = scene.scale_content_mask(
+            &gpui::ContentMask::rounded(
+                Bounds::new(
+                    gpui::point(gpui::px(16.), gpui::px(0.)),
+                    gpui::size(gpui::px(16.), gpui::px(16.)),
+                ),
+                Corners::all(gpui::px(8.)),
+            ),
+            1.,
+        );
+        scene.insert_primitive(rounded);
+        scene.insert_render_pass_boundary(EndGroup);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        // Inside the rounded mask, and outside it in the corner.
+        assert_pixel(&image, 8 * 32 + 24, [191, 63, 127]);
+        assert_pixel(&image, 31, [127, 127, 255]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subpixel_text_in_an_opacity_group_covers_what_is_below() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(8, 8);
+        let tile_size = device_size(4, 4);
+        let tile = renderer
+            .sprite_atlas()
+            .get_or_insert_with(
+                gpui::AtlasKey::Glyph(gpui::RenderGlyphParams {
+                    font_id: gpui::FontId(0),
+                    glyph_id: gpui::GlyphId(0),
+                    font_size: gpui::px(4.),
+                    subpixel_variant: Point::default(),
+                    scale_factor: 1.,
+                    is_emoji: false,
+                    subpixel_rendering: true,
+                    dilation: 0,
+                }),
+                &mut || Ok(Some((tile_size, vec![255; 4 * 4 * 4].into()))),
+            )?
+            .context("glyph tile")?;
+        let background = solid_quad(0., 0., 8., 8., gpui::white());
+        let mut scene = Scene::default();
+        scene.insert_primitive(background);
+        scene.insert_render_pass_boundary(RenderPassBoundary::BeginGroup { opacity: 0.5 });
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            bounds: background.bounds,
+            content_mask: background.content_mask,
+            color: gpui::black(),
+            transformation: Default::default(),
+        });
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, size)?;
+        assert_pixel(&image, 3 * 8 + 3, [127, 127, 127]);
         Ok(())
     }
 

@@ -1402,6 +1402,46 @@ SubpixelSpriteFragmentOutput subpixel_sprite_fragment(MonochromeSpriteFragmentIn
     return output;
 }
 
+// In an opacity group's layer, which needs one alpha for all channels.
+MonochromeSpriteFragmentInput layer_subpixel_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    return monochrome_sprite_vertex(vertex_id, instance_id);
+}
+
+float4 layer_subpixel_sprite_fragment(MonochromeSpriteFragmentInput input): SV_Target {
+    float mask_alpha = clip_coverage(input.position.xy, input.clips);
+    float2 tile_position = clamp(
+        input.tile_position, input.tile_texel_centers.xy, input.tile_texel_centers.zw);
+    float sample = dot(t_sprite.Sample(s_sprite, tile_position).rgb, (1.0f / 3.0f).xxx);
+    float alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, grayscale_enhanced_contrast, gamma_ratios);
+    return float4(input.color.rgb, input.color.a * alpha_corrected * mask_alpha);
+}
+
+/*
+**
+**              Opacity group composite
+**
+*/
+
+struct CompositeFragmentInput {
+    float4 position: SV_Position;
+    nointerpolation float opacity: TEXCOORD0;
+};
+
+// A triangle covering the target, in front of the cleared depth.
+CompositeFragmentInput composite_vertex(uint vertex_id: SV_VertexID) {
+    float2 corner = float2((vertex_id << 1u) & 2u, vertex_id & 2u);
+    CompositeFragmentInput output;
+    output.position = float4(corner * 2.0f - 1.0f, 1.0f, 1.0f);
+    // The opacity's bits travel in the batch constant.
+    output.opacity = asfloat(batch_start_index);
+    return output;
+}
+
+// The layer is premultiplied, so its opacity scales all channels.
+float4 composite_fragment(CompositeFragmentInput input): SV_Target {
+    return t_sprite.Load(int3(input.position.xy, 0)) * input.opacity;
+}
+
 /*
 **
 **              Polychrome sprites

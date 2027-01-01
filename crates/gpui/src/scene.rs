@@ -198,13 +198,65 @@ struct Layer {
 
 /// Work between two ordered segments. Recorded operations contain only the
 /// request, never a texture or frame index, so cached views sample fresh pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RenderPassBoundary {
     /// Make the accumulated color available as a full-size, read-only texture
     /// before drawing the next segment, preserving the color unchanged.
     /// Effect variants can process this input into the next target here.
     /// The renderer may recycle the input after encoding the boundary.
     Backdrop,
+    /// Start an opacity group: what follows is painted into a transparent layer
+    /// of its own until the matching [`Self::EndGroup`]. A [`Self::Backdrop`]
+    /// inside the group sees only that layer.
+    BeginGroup {
+        /// The opacity of the layer as a whole. At 1 or more there is no layer,
+        /// and at 0 or less nothing in the group is painted.
+        opacity: f32,
+    },
+    /// End the innermost opacity group and composite its layer, once, over what
+    /// the group started on. Ignored if no group is open.
+    EndGroup,
+}
+
+#[derive(Clone, Copy)]
+enum OpenGroup {
+    /// Fully opaque, so it paints straight into its parent.
+    Opaque,
+    Layer {
+        opacity: f32,
+    },
+    /// Invisible, itself or through an ancestor. Nothing reaches the scene.
+    Hidden,
+}
+
+/// A boundary in a scene, and the state of the segment that follows it.
+#[derive(Clone, Copy)]
+struct SegmentStart {
+    offsets: PrimitiveOffsets,
+    boundary: RenderPassBoundary,
+    group_depth: usize,
+    group_opacity: f32,
+}
+
+/// Which color textures one segment uses, for renderers that can't sample their
+/// presentation target. Textures are identified by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentTargets {
+    /// The texture the segment draws into. `None` is the presentation target.
+    pub target: Option<usize>,
+    /// The texture the segment's boundary reads: the previous color for
+    /// [`RenderPassBoundary::Backdrop`], or the layer being composited for
+    /// [`RenderPassBoundary::EndGroup`].
+    pub source: Option<usize>,
+}
+
+/// The textures a scene needs, and how its segments use them.
+#[derive(Debug)]
+pub struct TargetPlan {
+    /// One entry for each of [`Scene::segments`].
+    pub segments: SmallVec<[SegmentTargets; 1]>,
+    /// How many full-size textures the plan refers to.
+    pub texture_count: usize,
 }
 
 /// Absolute positions in the uploaded instance arrays. Draw orders and atlas
@@ -231,12 +283,21 @@ pub struct SceneSegment<'a> {
     pub boundary: Option<RenderPassBoundary>,
     /// The last pass can draw directly into the presentation target.
     pub is_last: bool,
+    /// How many opacity group layers this segment paints inside. At zero it
+    /// paints onto the window.
+    pub group_depth: usize,
+    /// For [`RenderPassBoundary::EndGroup`], the opacity to composite the ended
+    /// group's layer with. Otherwise 1.
+    pub group_opacity: f32,
 }
 
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
-    boundaries: Vec<(PrimitiveOffsets, RenderPassBoundary)>,
+    boundaries: Vec<SegmentStart>,
+    open_groups: Vec<OpenGroup>,
+    /// How many of `open_groups` are [`OpenGroup::Hidden`].
+    hidden_groups: usize,
     /// Transient buffer holding primitives only while nested layers are open.
     layer_primitives: Vec<Primitive>,
     primitive_bounds: BoundsTree,
@@ -274,6 +335,8 @@ impl Scene {
     pub fn clear(&mut self) {
         self.rounded_clips.clear();
         self.boundaries.clear();
+        self.open_groups.clear();
+        self.hidden_groups = 0;
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
         self.primitive_bounds.clear();
@@ -358,9 +421,41 @@ impl Scene {
         self.layer_primitives.clear();
     }
 
+    /// Apply a boundary. Opacity groups that need no layer don't split the scene,
+    /// and boundaries inside an invisible group have nothing to act on.
+    pub fn insert_render_pass_boundary(&mut self, boundary: RenderPassBoundary) {
+        match boundary {
+            RenderPassBoundary::Backdrop => {
+                if self.hidden_groups == 0 {
+                    self.split_segment(boundary, 1.0);
+                }
+            }
+            RenderPassBoundary::BeginGroup { opacity } => {
+                let group = if self.hidden_groups == 0 && opacity >= 1.0 {
+                    OpenGroup::Opaque
+                } else if self.hidden_groups == 0 && opacity > 0.0 {
+                    OpenGroup::Layer { opacity }
+                } else {
+                    OpenGroup::Hidden
+                };
+                self.open_groups.push(group);
+                match group {
+                    OpenGroup::Opaque => {}
+                    OpenGroup::Layer { .. } => self.split_segment(boundary, 1.0),
+                    OpenGroup::Hidden => self.hidden_groups += 1,
+                }
+            }
+            RenderPassBoundary::EndGroup => match self.open_groups.pop() {
+                Some(OpenGroup::Layer { opacity }) => self.split_segment(boundary, opacity),
+                Some(OpenGroup::Hidden) => self.hidden_groups -= 1,
+                Some(OpenGroup::Opaque) | None => {}
+            },
+        }
+    }
+
     /// Split even empty passes. A boundary takes precedence over layer sorting,
     /// so close pending layers and resume only the ones still open.
-    pub fn insert_render_pass_boundary(&mut self, boundary: RenderPassBoundary) {
+    fn split_segment(&mut self, boundary: RenderPassBoundary, group_opacity: f32) {
         let depth = self.layer_stack.len();
         if depth != 0 {
             self.flush_layers();
@@ -371,7 +466,84 @@ impl Scene {
         }
         self.sort_segment();
         self.primitive_bounds.clear();
-        self.boundaries.push((self.offsets(), boundary));
+        let group_depth = self
+            .open_groups
+            .iter()
+            .filter(|group| matches!(group, OpenGroup::Layer { .. }))
+            .count();
+        self.boundaries.push(SegmentStart {
+            offsets: self.offsets(),
+            boundary,
+            group_depth,
+            group_opacity,
+        });
+    }
+
+    /// Assign a color texture to each segment that can't draw into the
+    /// presentation target, reusing textures once their contents are consumed.
+    pub fn plan_targets(&self) -> TargetPlan {
+        fn allocate(free: &mut SmallVec<[usize; 4]>, count: &mut usize) -> usize {
+            free.pop().unwrap_or_else(|| {
+                *count += 1;
+                *count - 1
+            })
+        }
+
+        // The window's color can go to the presentation target once no later
+        // backdrop needs to sample it.
+        let mut window_backdrops = self
+            .boundaries
+            .iter()
+            .filter(|start| {
+                start.group_depth == 0 && start.boundary == RenderPassBoundary::Backdrop
+            })
+            .count();
+        let mut free = SmallVec::new();
+        let mut texture_count = 0;
+        // The current color texture of the window and of each open group.
+        let mut current = SmallVec::<[Option<usize>; 4]>::new();
+        current.push((window_backdrops > 0).then(|| allocate(&mut free, &mut texture_count)));
+        let mut segments = SmallVec::new();
+        segments.push(SegmentTargets {
+            target: current.last().copied().flatten(),
+            source: None,
+        });
+
+        for start in &self.boundaries {
+            let source = match start.boundary {
+                RenderPassBoundary::Backdrop => {
+                    let mut to_presentation = false;
+                    if start.group_depth == 0 {
+                        window_backdrops -= 1;
+                        to_presentation = window_backdrops == 0;
+                    }
+                    // Allocate before releasing, so a pass never samples its output.
+                    let next = (!to_presentation).then(|| allocate(&mut free, &mut texture_count));
+                    let previous = current.pop().flatten();
+                    current.push(next);
+                    free.extend(previous);
+                    previous
+                }
+                RenderPassBoundary::BeginGroup { .. } => {
+                    current.push(Some(allocate(&mut free, &mut texture_count)));
+                    None
+                }
+                RenderPassBoundary::EndGroup => {
+                    let layer = current.pop().flatten();
+                    free.extend(layer);
+                    layer
+                }
+            };
+            segments.push(SegmentTargets {
+                target: current.last().copied().flatten(),
+                source,
+            });
+        }
+
+        TargetPlan {
+            segments,
+            texture_count,
+        }
     }
 
     fn offsets(&self) -> PrimitiveOffsets {
@@ -454,6 +626,9 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Cow<'_, Primitive>) -> bool {
+        if self.hidden_groups != 0 {
+            return false;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -549,7 +724,7 @@ impl Scene {
                 PaintOperation::FlatLayer(header) => {
                     let body_len = header.len as usize;
                     if self.layer_stack.is_empty() {
-                        if body_len > 0 {
+                        if body_len > 0 && self.hidden_groups == 0 {
                             let order = self.primitive_bounds.insert(
                                 header.bounds,
                                 header.max_kind,
@@ -604,7 +779,7 @@ impl Scene {
         let start = self
             .boundaries
             .last()
-            .map(|(offsets, _)| *offsets)
+            .map(|start| start.offsets)
             .unwrap_or_default();
         let keys = &mut self.sort_keys;
         sort_in_place(&mut self.shadows[start.shadows..], keys, |shadow| {
@@ -638,6 +813,10 @@ impl Scene {
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        // Renderers rely on every layer being composited.
+        while !self.open_groups.is_empty() {
+            self.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        }
         self.sort_segment();
         self.keep_first_painted_native_views();
 
@@ -676,10 +855,10 @@ impl Scene {
             let keep = first_painted.contains(&(native_view.id, native_view.hitbox_id));
             visited += 1;
             kept += usize::from(keep);
-            while let Some((offsets, _)) =
-                boundaries.next_if(|(end, _)| end.native_views <= visited)
+            while let Some(start) =
+                boundaries.next_if(|start| start.offsets.native_views <= visited)
             {
-                offsets.native_views = offsets.native_views.min(kept);
+                start.offsets.native_views = start.offsets.native_views.min(kept);
             }
             keep
         });
@@ -693,10 +872,12 @@ impl Scene {
             let next = self.boundaries.get(index);
             SceneSegment {
                 scene: self,
-                start: previous.map(|(start, _)| start).unwrap_or_default(),
-                end: next.map(|(end, _)| *end).unwrap_or_else(|| self.offsets()),
-                boundary: previous.map(|(_, boundary)| boundary),
+                start: previous.map(|start| start.offsets).unwrap_or_default(),
+                end: next.map_or_else(|| self.offsets(), |end| end.offsets),
+                boundary: previous.map(|start| start.boundary),
                 is_last: next.is_none(),
+                group_depth: previous.map_or(0, |start| start.group_depth),
+                group_opacity: previous.map_or(1.0, |start| start.group_opacity),
             }
         })
     }
@@ -1757,6 +1938,125 @@ mod tests {
         scene.finish();
         assert_eq!(scene.segments().len(), 1);
         assert_eq!(scene.segments().next().unwrap().quads(), 0..1);
+    }
+
+    fn begin_group(opacity: f32) -> RenderPassBoundary {
+        RenderPassBoundary::BeginGroup { opacity }
+    }
+
+    fn group_states(scene: &Scene) -> Vec<(usize, f32, Range<usize>)> {
+        scene
+            .segments()
+            .map(|segment| (segment.group_depth, segment.group_opacity, segment.quads()))
+            .collect()
+    }
+
+    #[test]
+    fn nested_opacity_groups_split_only_when_they_need_a_layer() {
+        let mut scene = Scene::default();
+        scene.insert_render_pass_boundary(begin_group(0.5));
+        scene.insert_primitive(quad(0.));
+        scene.insert_render_pass_boundary(begin_group(1.));
+        scene.insert_render_pass_boundary(begin_group(0.25));
+        scene.insert_primitive(quad(0.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_primitive(quad(0.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        // Unmatched ends are ignored.
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.finish();
+
+        assert_eq!(
+            group_states(&scene),
+            [
+                (0, 1., 0..0),
+                (1, 1., 0..1),
+                (2, 1., 1..2),
+                (1, 0.25, 2..3),
+                (0, 0.5, 3..3),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invisible_group_keeps_everything_in_it_out_of_the_scene() {
+        let mut scene = Scene::default();
+        scene.insert_render_pass_boundary(begin_group(0.));
+        scene.insert_primitive(quad(0.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_render_pass_boundary(begin_group(0.5));
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.pop_layer();
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_primitive(quad(0.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_primitive(quad(0.));
+        scene.finish();
+
+        assert_eq!(group_states(&scene), [(0, 1., 0..1)]);
+    }
+
+    #[test]
+    fn finishing_a_scene_composites_open_groups() {
+        let mut scene = Scene::default();
+        scene.insert_render_pass_boundary(begin_group(0.5));
+        scene.insert_primitive(quad(0.));
+        scene.finish();
+
+        assert_eq!(
+            group_states(&scene),
+            [(0, 1., 0..0), (1, 1., 0..1), (0, 0.5, 1..1)]
+        );
+    }
+
+    #[test]
+    fn target_plan_reuses_textures_across_groups_and_backdrops() {
+        let targets = |target, source| SegmentTargets { target, source };
+        let mut scene = Scene::default();
+        assert_eq!(
+            scene.plan_targets().segments.as_slice(),
+            [targets(None, None)]
+        );
+
+        // Without a backdrop the window stays on the presentation target, and
+        // sibling groups share one layer.
+        for _ in 0..2 {
+            scene.insert_render_pass_boundary(begin_group(0.5));
+            scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        }
+        let plan = scene.plan_targets();
+        assert_eq!(plan.texture_count, 1);
+        assert_eq!(
+            plan.segments.as_slice(),
+            [
+                targets(None, None),
+                targets(Some(0), None),
+                targets(None, Some(0)),
+                targets(Some(0), None),
+                targets(None, Some(0)),
+            ]
+        );
+
+        // A later backdrop needs the window's color in a texture until then.
+        scene.clear();
+        scene.insert_render_pass_boundary(begin_group(0.5));
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+        let plan = scene.plan_targets();
+        assert_eq!(plan.texture_count, 3);
+        assert_eq!(
+            plan.segments.as_slice(),
+            [
+                targets(Some(0), None),
+                targets(Some(1), None),
+                targets(Some(2), Some(1)),
+                targets(Some(0), Some(2)),
+                targets(None, Some(0)),
+            ]
+        );
     }
 
     #[test]
