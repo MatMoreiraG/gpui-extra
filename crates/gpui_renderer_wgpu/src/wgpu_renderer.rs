@@ -25,12 +25,14 @@ const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 const STORAGE_BUFFER_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_storage.wgsl"),
+    include_str!("backdrop_blur.wgsl"),
 );
 
 /// Shader variant for adapters without storage buffers (WebGL2 and some OpenGL ES drivers).
 const WEBGL_SHADERS: &str = concat!(
     include_str!("shaders.wgsl"),
     include_str!("shaders_webgl.wgsl"),
+    include_str!("backdrop_blur.wgsl"),
 );
 
 /// Subpixel text rendering requires dual-source blending, so it gets its own variants.
@@ -222,23 +224,29 @@ impl BackdropTargets {
         texture.create_view(&Default::default())
     }
 
-    fn blur_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        // This pass uses only uniforms and sampled textures, including on WebGL.
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("backdrop_blur"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop_blur.wgsl").into()),
+    fn blur_pipeline(
+        resources: &WgpuResources,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        let device = &resources.device;
+        let module = &resources.pipelines.shader_module;
+        let layouts = &resources.bind_group_layouts;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop_blur_layout"),
+            bind_group_layouts: &[Some(&layouts.globals), Some(&layouts.blur)],
+            immediate_size: 0,
         });
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("backdrop_blur"),
-            layout: None,
+            layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &module,
+                module,
                 entry_point: Some("vs_blur"),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &module,
+                module,
                 entry_point: Some("fs_blur"),
                 targets: &[Some(format.into())],
                 compilation_options: Default::default(),
@@ -257,6 +265,7 @@ impl BackdropTargets {
         &self,
         boundary: RenderPassBoundary,
         resources: &WgpuResources,
+        globals: &wgpu::BindGroup,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
@@ -269,7 +278,7 @@ impl BackdropTargets {
                 let format = source.texture().format();
                 let pipeline = self
                     .blur_pipeline
-                    .get_or_init(|| Self::blur_pipeline(device, format));
+                    .get_or_init(|| Self::blur_pipeline(resources, format));
                 let scratch = self
                     .scratch
                     .get_or_init(|| Self::texture(device, format, source.texture().size()));
@@ -285,7 +294,7 @@ impl BackdropTargets {
                     });
                     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("backdrop_blur"),
-                        layout: &pipeline.get_bind_group_layout(0),
+                        layout: &resources.bind_group_layouts.blur,
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
@@ -319,7 +328,8 @@ impl BackdropTargets {
                         ..Default::default()
                     });
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &group, &[]);
+                    pass.set_bind_group(0, globals, &[]);
+                    pass.set_bind_group(1, &group, &[]);
                     pass.draw(0..3, 0..1);
                 }
             }
@@ -376,6 +386,7 @@ pub struct WgpuSurfaceConfig {
 }
 
 struct WgpuPipelines {
+    shader_module: wgpu::ShaderModule,
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
@@ -432,6 +443,7 @@ struct WgpuBindGroupLayouts {
     path_tiles: wgpu::BindGroupLayout,
     texture: wgpu::BindGroupLayout,
     surfaces: wgpu::BindGroupLayout,
+    blur: wgpu::BindGroupLayout,
 }
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
@@ -943,56 +955,64 @@ impl WgpuRendererCore {
             ],
         });
 
-        let surfaces = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("surfaces_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<SurfaceParams>() as u64
-                        ),
+        // Surfaces and blur both sample two textures with a uniform block.
+        let two_textures = |label, uniform_size| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some(label),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(uniform_size),
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            })
+        };
 
         WgpuBindGroupLayouts {
             globals,
             instances,
             path_tiles,
             texture,
-            surfaces,
+            surfaces: two_textures(
+                "surfaces_layout",
+                std::mem::size_of::<SurfaceParams>() as u64,
+            ),
+            blur: two_textures(
+                "blur_layout",
+                std::mem::size_of::<gpui::BackdropBlurPass>() as u64,
+            ),
         }
     }
 
@@ -1314,6 +1334,7 @@ impl WgpuRendererCore {
         );
 
         WgpuPipelines {
+            shader_module,
             quads,
             opaque_quads,
             shadows,
@@ -1873,6 +1894,7 @@ impl WgpuRendererCore {
                     backdrop.apply_boundary(
                         boundary,
                         &self.resources,
+                        &globals_bind_group,
                         &mut encoder,
                         source.context("missing backdrop source")?,
                         target,
@@ -3372,14 +3394,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backdrop_blur_shader_validates_without_storage_buffers() {
-        validate_wgsl(
-            include_str!("backdrop_blur.wgsl"),
-            naga::valid::Capabilities::empty(),
-        );
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn backdrop_blur_filters_only_earlier_pixels_inside_the_mask() -> anyhow::Result<()> {
@@ -3399,6 +3413,13 @@ mod tests {
                 opacity: 0.5,
             };
             blur.corner_radii.top_left = ScaledPixels(16.);
+            let mut radii = Corners::default();
+            radii.bottom_left = ScaledPixels(12.);
+            scene.rounded_clips.push(gpui::RoundedClip {
+                bounds: blur.content_mask.bounds,
+                radii,
+            });
+            blur.content_mask.clip_count = 1;
             scene.insert_render_pass_boundary(RenderPassBoundary::BackdropBlur(blur));
             scene.insert_primitive(solid_quad(48., 24., 4., 4., gpui::white()));
             scene.finish();
@@ -3411,12 +3432,14 @@ mod tests {
             // spread to the backdrop even with the opaque prepass enabled.
             assert_eq!(pixel(47, 24)[1], 0);
             // At the boundary a half-opacity Gaussian mixes in just under 25% blue.
-            for [blue, green, red, alpha] in [pixel(24, 95), pixel(83, 24)] {
+            for [blue, green, red, alpha] in [pixel(24, 72), pixel(83, 24)] {
                 assert!((53..=63).contains(&blue), "radius={radius}, blue={blue}");
                 assert_eq!((green, alpha), (0, 255));
                 assert!((blue as i32 + red as i32 - 255).abs() <= 1);
             }
-            let tail = pixel(32, 95)[0];
+            // Only the ancestor rounds the bottom left corner.
+            assert_eq!(pixel(24, 95), [0, 0, 255, 255]);
+            let tail = pixel(32, 72)[0];
             assert_eq!(tail > 20, radius == 12.);
         }
         Ok(())

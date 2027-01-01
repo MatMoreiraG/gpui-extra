@@ -214,6 +214,7 @@ impl BackdropTargets {
         source: Option<&ProtocolObject<dyn MTLTexture>>,
         target: &ProtocolObject<dyn MTLTexture>,
         group_opacity: f32,
+        rounded_clips: &InstanceBinding,
         begin: impl Fn(
             &ProtocolObject<dyn MTLTexture>,
             MTLLoadAction,
@@ -251,7 +252,7 @@ impl BackdropTargets {
                             input: &ProtocolObject<dyn MTLTexture>,
                             params: &gpui::BackdropBlurPass| {
                     encoder.setRenderPipelineState(pipeline);
-                    // SAFETY: Metal copies the 1600 bytes matching BlurParams.
+                    // SAFETY: Metal copies BlurParams and retains the scene clip buffer.
                     // Both inputs are live, distinct from the render target,
                     // and the full-screen triangle needs no vertex buffers.
                     unsafe {
@@ -259,6 +260,11 @@ impl BackdropTargets {
                             ptr::NonNull::from(params).cast(),
                             mem::size_of_val(params),
                             0,
+                        );
+                        encoder.setFragmentBuffer_offset_atIndex(
+                            Some(&rounded_clips.buffer),
+                            rounded_clips.offset,
+                            GlobalInputIndex::RoundedClips as usize,
                         );
                         encoder.setFragmentTexture_atIndex(Some(input), 0);
                         encoder.setFragmentTexture_atIndex(Some(source), 1);
@@ -1000,6 +1006,7 @@ impl MetalRenderer {
                                 source.map(|source| &**source),
                                 target,
                                 segment.group_opacity,
+                                &instance_bindings.rounded_clips,
                                 begin,
                             )?
                     }
