@@ -753,6 +753,64 @@ fragment float4 underline_fragment(UnderlineFragmentInput input [[stage_in]],
   return input.color * float4(1., 1., 1., alpha * mask_alpha);
 }
 
+struct PointFragmentInput {
+  float4 position [[position]];
+  float4 color [[flat]];
+  float2 center [[flat]];
+  float radius [[flat]];
+  uint shape [[flat]];
+  uint2 clips [[flat]];
+};
+
+// The fraction of the pixel centered at `position` that a point covers.
+float point_coverage(float2 position, float2 center, float radius, uint shape) {
+  float2 offset = abs(position - center);
+  if (shape == PointShape_Square) {
+    // The exact area that the square and the pixel share.
+    float2 overlap = clamp(float2(radius + 0.5) - offset, float2(0.0),
+                           float2(min(1.0, 2.0 * radius)));
+    return overlap.x * overlap.y;
+  }
+  // A circle narrower than a pixel fades instead of shrinking further, so
+  // that it doesn't disappear between pixel centers.
+  return saturate(max(radius, 0.5f) + 0.5 - length(offset)) *
+         min(1.0, 4.0 * radius * radius);
+}
+
+vertex PointFragmentInput point_vertex(
+    uint vertex_id [[vertex_id]], uint point_id [[instance_id]],
+    constant PointInstance *point_sprites [[buffer(PointInputIndex_Points)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  PointInstance sprite = point_sprites[point_id];
+  float2 center = float2(sprite.center.x, sprite.center.y);
+  // `PointSprite::painted_bounds`.
+  float extent = max(sprite.radius, 0.5f) + 0.5;
+  Bounds_ScaledPixels bounds;
+  bounds.origin.x = center.x - extent;
+  bounds.origin.y = center.y - extent;
+  bounds.size.width = 2.0 * extent;
+  bounds.size.height = 2.0 * extent;
+  ClippedVertex clipped =
+      clip_to_mask(unit_vertex, bounds, sprite.content_mask.bounds);
+  return PointFragmentInput{
+      to_device_position_impl(clipped.position, viewport_size),
+      hsla_to_rgba(sprite.color),
+      center,
+      sprite.radius,
+      uint(sprite.shape),
+      clip_range(sprite.content_mask)};
+}
+
+fragment float4 point_fragment(PointFragmentInput input [[stage_in]],
+    const device ScaledRoundedClip *rounded_clips [[buffer(GlobalInputIndex_RoundedClips)]]) {
+  float coverage =
+      point_coverage(input.position.xy, input.center, input.radius, input.shape) *
+      clip_coverage(input.position.xy, input.clips, rounded_clips);
+  return input.color * float4(1., 1., 1., coverage);
+}
+
 struct MonochromeSpriteFragmentInput {
   float4 position [[position]];
   float2 tile_position;

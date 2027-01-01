@@ -1265,6 +1265,73 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
 
 /*
 **
+**              Points
+**
+*/
+
+struct PointInstance {
+    float2 center;
+    float radius;
+    uint shape;
+    Bounds content_mask;
+    uint2 clips;
+    Hsla color;
+};
+
+static const uint SQUARE_POINT = 1u;
+
+struct PointFragmentInput {
+    float4 position: SV_Position;
+    nointerpolation float4 color: COLOR;
+    nointerpolation float2 center: TEXCOORD0;
+    nointerpolation float radius: TEXCOORD1;
+    nointerpolation uint shape: TEXCOORD2;
+    nointerpolation uint2 clips: TEXCOORD5;
+};
+
+StructuredBuffer<PointInstance> point_sprites: register(t1);
+
+// The fraction of the pixel centered at `position` that a point covers.
+float point_coverage(float2 position, float2 center, float radius, uint shape) {
+    float2 offset = abs(position - center);
+    if (shape == SQUARE_POINT) {
+        // The exact area that the square and the pixel share.
+        float2 overlap = clamp(radius + 0.5 - offset, 0.0, min(1.0, 2.0 * radius));
+        return overlap.x * overlap.y;
+    }
+    // A circle narrower than a pixel fades instead of shrinking further, so
+    // that it doesn't disappear between pixel centers.
+    return saturate(max(radius, 0.5) + 0.5 - length(offset)) * min(1.0, 4.0 * radius * radius);
+}
+
+PointFragmentInput point_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    PointInstance sprite = point_sprites[batch_start_index + instance_id];
+    // `PointSprite::painted_bounds`.
+    float extent = max(sprite.radius, 0.5) + 0.5;
+    Bounds bounds;
+    bounds.origin = sprite.center - extent;
+    bounds.size = float2(2.0 * extent, 2.0 * extent);
+    ClippedVertex vertex = clip_to_mask(unit_vertex, bounds, sprite.content_mask);
+
+    PointFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.color = hsla_to_rgba(sprite.color);
+    output.center = sprite.center;
+    output.radius = sprite.radius;
+    output.shape = sprite.shape;
+    output.clips = sprite.clips;
+    return output;
+}
+
+float4 point_fragment(PointFragmentInput input): SV_Target {
+    float coverage = point_coverage(input.position.xy, input.center, input.radius, input.shape)
+        * clip_coverage(input.position.xy, input.clips);
+    return input.color * float4(1., 1., 1., coverage);
+}
+
+/*
+**
 **              Monochrome sprites
 **
 */

@@ -8,10 +8,10 @@ use std::borrow::Cow;
 use anyhow::{Context as _, Result};
 use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
-    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
-    PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
-    linear_gradient,
+    Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PaintedPoints, PlatformAtlas,
+    PlatformHeadlessRenderer, Point, PointShape, PointSprite, PolychromeSprite, Quad,
+    RenderImageParams, RenderPassBoundary, RenderSvgParams, ScaledPixels, Scene, SharedString,
+    Size, TransformationMatrix, linear_color_stop, linear_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -540,6 +540,100 @@ fn tiny_tile_churn_does_not_overlap_a_live_tile() -> Result<()> {
         (keeper.texture_id, keeper.bounds.origin)
     );
     Ok(())
+}
+
+/// Points cover each pixel by the area or distance inside their shape, wherever
+/// their centers fall within a pixel.
+#[test]
+fn points_have_analytic_coverage_at_fractional_centers() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    let background = solid_quad(0., 0., 40., 16., gpui::black());
+    let content_mask = background.content_mask;
+    scene.insert_primitive(background);
+    scene.insert_primitive(PaintedPoints::new(
+        [
+            point_sprite(8.25, 8., 2., gpui::white(), PointShape::Square),
+            point_sprite(24.5, 8.5, 4., gpui::white(), PointShape::Circle),
+        ],
+        content_mask,
+    ));
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(40, 16))?;
+
+    assert_pixel(&image, 5, 7, BLACK);
+    assert_pixel(&image, 6, 7, [191, 191, 191, 255]);
+    assert_pixel(&image, 8, 7, WHITE);
+    assert_pixel(&image, 10, 7, [64, 64, 64, 255]);
+    assert_pixel(&image, 8, 10, BLACK);
+
+    assert_pixel(&image, 24, 8, WHITE);
+    assert_pixel(&image, 28, 8, [128, 128, 128, 255]);
+    assert_pixel(&image, 29, 8, BLACK);
+    assert_pixel(&image, 27, 11, [66, 66, 66, 255]);
+    Ok(())
+}
+
+/// Points are composited with their opacity group, keep their own instances
+/// across render passes and are cut by rounded clips.
+#[test]
+fn points_follow_groups_render_passes_and_rounded_clips() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    let background = solid_quad(0., 0., 40., 32., gpui::blue());
+    let content_mask = background.content_mask;
+    scene.insert_primitive(background);
+
+    scene.insert_render_pass_boundary(RenderPassBoundary::BeginGroup { opacity: 0.5 });
+    scene.insert_primitive(PaintedPoints::new(
+        [point_sprite(10., 10., 6., gpui::red(), PointShape::Square)],
+        content_mask,
+    ));
+    scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+
+    scene.insert_render_pass_boundary(RenderPassBoundary::Backdrop);
+    scene.insert_primitive(PaintedPoints::new(
+        [point_sprite(
+            30.,
+            10.,
+            4.,
+            gpui::rgb(0x00ff00).into(),
+            PointShape::Circle,
+        )],
+        content_mask,
+    ));
+    let rounded = ContentMask::rounded(
+        Bounds::new(
+            gpui::point(gpui::px(0.), gpui::px(16.)),
+            gpui::size(gpui::px(16.), gpui::px(16.)),
+        ),
+        Corners::all(gpui::px(8.)),
+    );
+    let rounded = scene.scale_content_mask(&rounded, 1.);
+    scene.insert_primitive(PaintedPoints::new(
+        [point_sprite(8., 24., 8., gpui::red(), PointShape::Square)],
+        rounded,
+    ));
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(40, 32))?;
+
+    assert_pixel(&image, 10, 10, [128, 0, 128, 255]);
+    assert_pixel(&image, 30, 10, GREEN);
+    assert_pixel(&image, 8, 24, RED);
+    assert_pixel(&image, 0, 16, BLUE);
+    Ok(())
+}
+
+fn point_sprite(x: f32, y: f32, radius: f32, color: Hsla, shape: PointShape) -> PointSprite {
+    PointSprite {
+        center: Point {
+            x: x.into(),
+            y: y.into(),
+        },
+        radius: radius.into(),
+        color,
+        shape,
+    }
 }
 
 fn device_size(width: i32, height: i32) -> Size<DevicePixels> {

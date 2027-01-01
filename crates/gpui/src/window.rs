@@ -39,8 +39,9 @@ use crate::{
     FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
     InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+    MouseUpEvent, NativeViewId, PaintedPath, PaintedPoints, Path, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PointSprite,
+    PolychromeSprite, Priority,
     PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
     ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
     Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
@@ -5592,6 +5593,32 @@ impl Window {
             scale_factor,
             content_mask,
             color.opacity(opacity),
+        ));
+    }
+
+    /// Paint anti-aliased circles and squares into the scene for the next frame at the current
+    /// z-index.
+    ///
+    /// Centers and radii are in the window's device pixels (logical pixels times
+    /// [`Self::scale_factor`]) and aren't snapped to the pixel grid, so points can move by less
+    /// than a pixel. The points of one call are drawn in the order given, with one instanced
+    /// draw. Pass many points to one call rather than calling this once for each.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_points(&mut self, points: &[PointSprite]) {
+        self.invalidator.debug_assert_paint();
+        if points.is_empty() {
+            return;
+        }
+
+        let opacity = self.element_opacity();
+        let content_mask = self.snapped_content_mask();
+        self.rendered_frame.insert_primitive(PaintedPoints::new(
+            points.iter().map(|sprite| PointSprite {
+                color: sprite.color.opacity(opacity),
+                ..*sprite
+            }),
+            content_mask,
         ));
     }
 
@@ -12933,6 +12960,90 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_views_replay_points_with_their_opacity_and_clips(cx: &mut TestAppContext) {
+        struct Plot {
+            paints: Rc<Cell<usize>>,
+        }
+
+        impl Render for Plot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let paints = self.paints.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        paints.set(paints.get() + 1);
+                        let sprite = crate::PointSprite {
+                            center: point(ScaledPixels(10.25), ScaledPixels(20.75)),
+                            radius: ScaledPixels(1.5),
+                            color: crate::red(),
+                            shape: crate::PointShape::Square,
+                        };
+                        let mask = ContentMask::rounded(
+                            Bounds::new(point(px(0.), px(0.)), size(px(50.), px(50.))),
+                            Corners::all(px(8.)),
+                        );
+                        window.with_content_mask(Some(mask), |window| {
+                            window.paint_points(&[sprite]);
+                        });
+                    },
+                )
+                .size_full()
+            }
+        }
+
+        struct Root(Entity<Plot>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().opacity(0.5).child(
+                    self.0
+                        .clone()
+                        .cached(StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let paints = Rc::new(Cell::new(0));
+        let window = cx.add_window(|_, cx| {
+            Root(cx.new(|_| Plot {
+                paints: paints.clone(),
+            }))
+        });
+        let mut first_paints = None;
+        for _ in 0..3 {
+            window.update(cx, |_, _, cx| cx.notify()).unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx);
+                let [points] = window.rendered_frame.scene.points.as_slice() else {
+                    panic!("expected one run of points");
+                };
+                let [sprite] = points.sprites() else {
+                    panic!("expected one point");
+                };
+                assert_eq!(
+                    sprite.center,
+                    point(ScaledPixels(10.25), ScaledPixels(20.75))
+                );
+                assert_eq!(sprite.color.a, 0.5);
+                let mask = points.content_mask();
+                assert_eq!(mask.clip_count, 1);
+                assert!(
+                    window
+                        .rendered_frame
+                        .scene
+                        .rounded_clips
+                        .get(mask.clip_start as usize)
+                        .is_some()
+                );
+            })
+            .unwrap();
+            // Only the root is notified, so the view is replayed, not repainted.
+            let painted = *first_paints.get_or_insert(paints.get());
+            assert_eq!(paints.get(), painted);
+        }
     }
 
     #[gpui::test]

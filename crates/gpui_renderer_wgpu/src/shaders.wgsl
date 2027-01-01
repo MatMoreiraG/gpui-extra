@@ -1440,6 +1440,68 @@ fn fs_underline(input: UnderlineVarying) -> @location(0) vec4<f32> {
     return blend_color(input.color, (alpha * input.color.a) * clip_coverage(input.position.xy, input.clips));
 }
 
+// --- points --- //
+
+// `gpui::PointInstance`.
+struct PointSprite {
+    center: vec2<f32>,
+    radius: f32,
+    shape: u32,
+    content_mask: Bounds,
+    clips: vec2<u32>,
+    color: Hsla,
+}
+
+const SQUARE_POINT: u32 = 1u;
+
+struct PointVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) center: vec2<f32>,
+    @location(2) @interpolate(flat) radius: f32,
+    @location(3) @interpolate(flat) shape: u32,
+    @location(4) @interpolate(flat) clips: vec2<u32>,
+}
+
+// The fraction of the pixel centered at `position` that a point covers.
+fn point_coverage(position: vec2<f32>, center: vec2<f32>, radius: f32, shape: u32) -> f32 {
+    let offset = abs(position - center);
+    if (shape == SQUARE_POINT) {
+        // The exact area that the square and the pixel share.
+        let overlap = clamp(vec2<f32>(radius + 0.5) - offset, vec2<f32>(0.0),
+            vec2<f32>(min(1.0, 2.0 * radius)));
+        return overlap.x * overlap.y;
+    }
+    // A circle narrower than a pixel fades instead of shrinking further, so
+    // that it doesn't disappear between pixel centers.
+    return saturate(max(radius, 0.5) + 0.5 - length(offset)) * min(1.0, 4.0 * radius * radius);
+}
+
+@vertex
+fn vs_point(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> PointVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let sprite = load_point_sprite(instance_id);
+    // `PointSprite::painted_bounds`.
+    let extent = max(sprite.radius, 0.5) + 0.5;
+    let bounds = Bounds(sprite.center - vec2<f32>(extent), vec2<f32>(2.0 * extent));
+    let clipped = clip_to_mask(unit_vertex, bounds, sprite.content_mask);
+
+    var out = PointVarying();
+    out.position = to_device_position_impl(clipped.position);
+    out.color = hsla_to_rgba(sprite.color);
+    out.center = sprite.center;
+    out.radius = sprite.radius;
+    out.shape = sprite.shape;
+    out.clips = sprite.clips;
+    return out;
+}
+
+@fragment
+fn fs_point(input: PointVarying) -> @location(0) vec4<f32> {
+    let coverage = point_coverage(input.position.xy, input.center, input.radius, input.shape);
+    return blend_color(input.color, coverage * clip_coverage(input.position.xy, input.clips));
+}
+
 // --- monochrome sprites --- //
 
 struct MonochromeSprite {

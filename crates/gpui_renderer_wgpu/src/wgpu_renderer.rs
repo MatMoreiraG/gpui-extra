@@ -2,7 +2,7 @@ use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch,
+    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PaintedPoints, PrimitiveBatch,
     RenderPassBoundary, ScaledPixels, Scene, Size, get_gamma_correction_ratios, quad_depth,
     quad_depth_scale,
 };
@@ -392,6 +392,7 @@ struct WgpuPipelines {
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
     underlines: wgpu::RenderPipeline,
+    points: wgpu::RenderPipeline,
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     /// Subpixel glyphs drawn in grayscale, for opacity group layers.
@@ -432,6 +433,8 @@ struct InstanceBindings {
     shadows: InstanceBinding,
     path_tiles: PathTileBinding,
     underlines: InstanceBinding,
+    /// `None` for a scene without points, which then uploads nothing for them.
+    points: Option<InstanceBinding>,
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
@@ -1241,6 +1244,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let points = create_pipeline(
+            "points",
+            "vs_point",
+            "fs_point",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            false,
+            &shader_module,
+        );
+
         let mono_sprites = create_pipeline(
             "mono_sprites",
             "vs_mono_sprite",
@@ -1340,6 +1356,7 @@ impl WgpuRendererCore {
             shadows,
             path_tiles,
             underlines,
+            points,
             mono_sprites,
             subpixel_sprites,
             layer_subpixel_sprites,
@@ -1801,11 +1818,12 @@ impl WgpuRendererCore {
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
-                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
+                    "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} points, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
                     scene.underlines.len(),
+                    scene.points.iter().map(PaintedPoints::sprite_count).sum::<usize>(),
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
@@ -1869,6 +1887,7 @@ impl WgpuRendererCore {
                 });
 
         let mut path_tile_cursor = 0;
+        let mut point_cursor = 0;
         for (segment, targets) in segments.zip(plan.segments) {
             let texture = |index: usize| {
                 self.backdrop
@@ -2008,6 +2027,23 @@ impl WgpuRendererCore {
                         instance_range(range),
                         &mut pass,
                     ),
+                    PrimitiveBatch::Points(range) => {
+                        let points_start = point_cursor;
+                        point_cursor += scene.points[range]
+                            .iter()
+                            .map(PaintedPoints::sprite_count)
+                            .sum::<usize>();
+                        let instances = instance_bindings
+                            .points
+                            .as_ref()
+                            .context("missing point instances")?;
+                        self.draw_instances(
+                            instances,
+                            &self.resources().pipelines.points,
+                            instance_range(points_start..point_cursor),
+                            &mut pass,
+                        )
+                    }
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
@@ -2101,7 +2137,8 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        Ok(InstanceBindings {
+        let mut bindings = InstanceBindings {
+            points: None,
             quads: self.write_instance_binding(
                 "quads_bind_group",
                 instance_offset,
@@ -2133,7 +2170,20 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
-        })
+        };
+        // Written after the other primitives, which keeps their places in the upload.
+        if !scene.points.is_empty() {
+            let mut instances = Vec::new();
+            for points in &scene.points {
+                points.append_to(&mut instances);
+            }
+            bindings.points = Some(self.write_instance_binding(
+                "points_bind_group",
+                instance_offset,
+                &instances,
+            )?);
+        }
+        Ok(bindings)
     }
 
     fn create_texture_bind_group(
@@ -3816,6 +3866,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathCurve>(), 10 * 4);
         assert_eq!(std::mem::size_of::<PathPaint>(), 30 * 4);
         assert_eq!(std::mem::size_of::<Underline>(), 18 * 4);
+        assert_eq!(std::mem::size_of::<gpui::PointInstance>(), 14 * 4);
         assert_eq!(std::mem::size_of::<MonochromeSprite>(), 30 * 4);
         assert_eq!(std::mem::size_of::<SubpixelSprite>(), 30 * 4);
         assert_eq!(std::mem::size_of::<PolychromeSprite>(), 26 * 4);

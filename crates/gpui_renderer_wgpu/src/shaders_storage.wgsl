@@ -16,6 +16,11 @@ fn load_rounded_clip(index: u32) -> RoundedClip {
 @group(1) @binding(0) var<storage, read> b_underlines: array<Underline>;
 @group(1) @binding(0) var<storage, read> b_mono_sprites: array<MonochromeSprite>;
 @group(1) @binding(0) var<storage, read> b_poly_sprites: array<PolychromeSprite>;
+@group(1) @binding(0) var<storage, read> b_point_sprites: array<PointSprite>;
+
+fn load_point_sprite(instance_id: u32) -> PointSprite {
+    return b_point_sprites[instance_id];
+}
 
 fn load_quad(instance_id: u32) -> Quad {
     return b_quads[instance_id];

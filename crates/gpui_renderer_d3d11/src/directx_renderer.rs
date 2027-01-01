@@ -10,10 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, RenderPassBoundary,
-    Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
-    quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath,
+    PaintedPoints, PathCurve, PathPaint, PathTile, PlatformAtlas, PointInstance, PolychromeSprite,
+    PrimitiveBatch, Quad, RenderPassBoundary, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
@@ -284,6 +284,7 @@ struct DirectXRenderPipelines {
     path_paints: StructuredBuffer<PathPaint>,
     rounded_clips: StructuredBuffer<gpui::RoundedClip<gpui::ScaledPixels>>,
     underline_pipeline: PipelineState<Underline>,
+    point_pipeline: PipelineState<PointInstance>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     /// Subpixel glyphs drawn in grayscale, for opacity group layers.
@@ -643,6 +644,7 @@ impl D3D11Renderer {
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
         let mut path_tile_cursor = 0;
+        let mut point_cursor = 0;
         for segment in scene.segments() {
             if let Some(boundary) = segment.boundary {
                 let devices = self.devices.as_ref().context("devices missing")?;
@@ -731,6 +733,14 @@ impl D3D11Renderer {
                     PrimitiveBatch::Underlines(range) => {
                         self.draw_underlines(range.start, range.len())
                     }
+                    PrimitiveBatch::Points(range) => {
+                        let points_start = point_cursor;
+                        point_cursor += scene.points[range]
+                            .iter()
+                            .map(PaintedPoints::sprite_count)
+                            .sum::<usize>();
+                        self.draw_points(points_start..point_cursor)
+                    }
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                         self.draw_monochrome_sprites(texture_id, range.start, range.len())
                     }
@@ -751,11 +761,12 @@ impl D3D11Renderer {
                 result.with_context(|| {
                 format!(
                     "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                    {} paths, {} shadows, {} quads, {} underlines, {} points, {} mono, {} subpixel, {} poly, {} surfaces",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
                     scene.underlines.len(),
+                    scene.points.iter().map(PaintedPoints::sprite_count).sum::<usize>(),
                     scene.monochrome_sprites.len(),
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
@@ -1013,6 +1024,18 @@ impl D3D11Renderer {
             )?;
         }
 
+        if !scene.points.is_empty() {
+            let mut instances = Vec::new();
+            for points in &scene.points {
+                points.append_to(&mut instances);
+            }
+            self.pipelines.point_pipeline.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &instances,
+            )?;
+        }
+
         if !scene.monochrome_sprites.is_empty() {
             self.pipelines.mono_sprites.update_buffer(
                 &devices.device,
@@ -1101,6 +1124,22 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+        )
+    }
+
+    fn draw_points(&mut self, instances: Range<usize>) -> Result<()> {
+        if instances.is_empty() {
+            return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.point_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            instances.start as u32,
+            instances.len() as u32,
         )
     }
 
@@ -1494,6 +1533,13 @@ impl DirectXRenderPipelines {
             4,
             create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
         )?;
+        let point_pipeline = PipelineState::new(
+            device,
+            "point_pipeline",
+            ShaderModule::Point,
+            64,
+            create_blend_state(device, D3D11_BLEND_SRC_ALPHA)?,
+        )?;
         let mono_sprites = PipelineState::new(
             device,
             "monochrome_sprite_pipeline",
@@ -1538,6 +1584,7 @@ impl DirectXRenderPipelines {
             path_paints,
             rounded_clips: StructuredBuffer::new(device, "rounded_clips", 16)?,
             underline_pipeline,
+            point_pipeline,
             mono_sprites,
             subpixel_sprites,
             layer_subpixel_sprites,
@@ -2351,6 +2398,7 @@ pub(crate) mod shader_resources {
         OpaqueQuad,
         Shadow,
         Underline,
+        Point,
         PathTile,
         MonochromeSprite,
         SubpixelSprite,
@@ -2387,6 +2435,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
             (ShaderModule::Underline, ShaderStage::Fragment) => compiled_shader!("underline_ps"),
+            (ShaderModule::Point, ShaderStage::Vertex) => compiled_shader!("point_vs"),
+            (ShaderModule::Point, ShaderStage::Fragment) => compiled_shader!("point_ps"),
             (ShaderModule::PathTile, ShaderStage::Vertex) => compiled_shader!("path_tile_vs"),
             (ShaderModule::PathTile, ShaderStage::Fragment) => compiled_shader!("path_tile_ps"),
             (ShaderModule::MonochromeSprite, ShaderStage::Vertex) => {

@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles, point,
+    size,
 };
 use smallvec::SmallVec;
 use std::{
@@ -382,6 +383,7 @@ struct PrimitiveOffsets {
     quads: usize,
     paths: usize,
     underlines: usize,
+    points: usize,
     monochrome_sprites: usize,
     subpixel_sprites: usize,
     polychrome_sprites: usize,
@@ -426,6 +428,7 @@ pub struct Scene {
     pub quads: Vec<Quad>,
     pub paths: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
+    pub points: Vec<PaintedPoints>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
@@ -461,6 +464,7 @@ impl Scene {
         self.shadows.clear();
         self.quads.clear();
         self.underlines.clear();
+        self.points.clear();
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
@@ -502,6 +506,7 @@ impl Scene {
             + self.quads.len()
             + self.paths.len()
             + self.underlines.len()
+            + self.points.len()
             + self.monochrome_sprites.len()
             + self.subpixel_sprites.len()
             + self.polychrome_sprites.len()
@@ -671,6 +676,7 @@ impl Scene {
             quads: self.quads.len(),
             paths: self.paths.len(),
             underlines: self.underlines.len(),
+            points: self.points.len(),
             monochrome_sprites: self.monochrome_sprites.len(),
             subpixel_sprites: self.subpixel_sprites.len(),
             polychrome_sprites: self.polychrome_sprites.len(),
@@ -798,6 +804,11 @@ impl Scene {
                 order,
                 ..*underline
             }),
+            Primitive::Points(points) => {
+                let mut points = points.clone();
+                points.order = order;
+                self.points.push(points);
+            }
             Primitive::MonochromeSprite(sprite) => self
                 .monochrome_sprites
                 .push(MonochromeSprite { order, ..*sprite }),
@@ -918,6 +929,7 @@ impl Scene {
             keys,
             |underline| (underline.order, 0),
         );
+        self.points[start.points..].sort_by_key(|points| points.order);
         sort_in_place(
             &mut self.monochrome_sprites[start.monochrome_sprites..],
             keys,
@@ -1047,6 +1059,10 @@ impl<'a> SceneSegment<'a> {
             underlines_iter: self.scene.underlines[self.start.underlines..self.end.underlines]
                 .iter()
                 .peekable(),
+            points_start: self.start.points,
+            points_iter: self.scene.points[self.start.points..self.end.points]
+                .iter()
+                .peekable(),
             monochrome_sprites_start: self.start.monochrome_sprites,
             monochrome_sprites_iter: self.scene.monochrome_sprites
                 [self.start.monochrome_sprites..self.end.monochrome_sprites]
@@ -1140,6 +1156,7 @@ enum PrimitiveKind {
     Quad,
     Path,
     Underline,
+    Points,
     MonochromeSprite,
     SubpixelSprite,
     PolychromeSprite,
@@ -1156,13 +1173,14 @@ impl PrimitiveKind {
     /// one returned here. Otherwise, it needs a new draw order.
     fn max_shared_kind(self) -> Self {
         match self {
-            Self::MonochromeSprite => Self::Underline,
+            Self::MonochromeSprite => Self::Points,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
             kind @ (Self::Shadow
             | Self::Quad
             | Self::Path
             | Self::Underline
+            | Self::Points
             | Self::Surface
             | Self::NativeView) => kind,
         }
@@ -1269,6 +1287,7 @@ pub enum Primitive {
     Quad(Quad),
     Path(PaintedPath),
     Underline(Underline),
+    Points(PaintedPoints),
     MonochromeSprite(MonochromeSprite),
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
@@ -1284,6 +1303,7 @@ impl Primitive {
             Primitive::Quad(_) => PrimitiveKind::Quad,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
+            Primitive::Points(_) => PrimitiveKind::Points,
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
@@ -1298,6 +1318,7 @@ impl Primitive {
             Primitive::Quad(quad) => &quad.bounds,
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
+            Primitive::Points(points) => &points.bounds,
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
@@ -1314,6 +1335,7 @@ impl Primitive {
             | Primitive::Quad(_)
             | Primitive::Path(_)
             | Primitive::Underline(_)
+            | Primitive::Points(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_) => TransformationMatrix::unit(),
@@ -1336,6 +1358,7 @@ impl Primitive {
             Primitive::Quad(quad) => &mut quad.content_mask,
             Primitive::Path(path) => &mut path.paint.content_mask,
             Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::Points(points) => &mut points.content_mask,
             Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
@@ -1352,6 +1375,7 @@ impl Primitive {
             Primitive::Quad(quad) => &quad.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
+            Primitive::Points(points) => &points.content_mask,
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
@@ -1377,6 +1401,8 @@ struct BatchIterator<'a> {
     paths_iter: Peekable<slice::Iter<'a, PaintedPath>>,
     underlines_start: usize,
     underlines_iter: Peekable<slice::Iter<'a, Underline>>,
+    points_start: usize,
+    points_iter: Peekable<slice::Iter<'a, PaintedPoints>>,
     monochrome_sprites_start: usize,
     monochrome_sprites_iter: Peekable<slice::Iter<'a, MonochromeSprite>>,
     subpixel_sprites_start: usize,
@@ -1406,6 +1432,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.underlines_iter.peek().map(|u| u.order),
                 PrimitiveKind::Underline,
+            ),
+            (
+                self.points_iter.peek().map(|points| points.order),
+                PrimitiveKind::Points,
             ),
             (
                 self.monochrome_sprites_iter.peek().map(|s| s.order),
@@ -1496,6 +1526,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 }
                 self.underlines_start = underlines_end;
                 Some(PrimitiveBatch::Underlines(underlines_start..underlines_end))
+            }
+            PrimitiveKind::Points => {
+                let points_start = self.points_start;
+                let mut points_end = points_start + 1;
+                self.points_iter.next();
+                while self
+                    .points_iter
+                    .next_if(|points| (points.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    points_end += 1;
+                }
+                self.points_start = points_end;
+                Some(PrimitiveBatch::Points(points_start..points_end))
             }
             PrimitiveKind::MonochromeSprite => {
                 let texture_id = self.monochrome_sprites_iter.peek().unwrap().tile.texture_id;
@@ -1608,6 +1652,8 @@ pub enum PrimitiveBatch {
     Quads(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
+    /// A range of [`Scene::points`]. Renderers draw all of their sprites with one instanced draw.
+    Points(Range<usize>),
     MonochromeSprites {
         texture_id: AtlasTextureId,
         range: Range<usize>,
@@ -1633,6 +1679,7 @@ impl PrimitiveBatch {
             Self::Quads(range) => format!("quads ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
+            Self::Points(range) => format!("point runs ({})", range.len()),
             Self::MonochromeSprites { texture_id, range } => {
                 format!(
                     "monochrome sprites ({}) on atlas {}",
@@ -1724,6 +1771,149 @@ pub struct Shadow {
 impl From<Shadow> for Primitive {
     fn from(shadow: Shadow) -> Self {
         Primitive::Shadow(shadow)
+    }
+}
+
+/// The outline of a [`PointSprite`].
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
+pub enum PointShape {
+    /// A disc with the sprite's radius.
+    #[default]
+    Circle = 0,
+    /// An axis-aligned square whose sides are twice the sprite's radius.
+    Square = 1,
+}
+
+/// An anti-aliased point, painted by [`crate::Window::paint_points`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointSprite {
+    /// The center, in the window's device pixels. It isn't snapped to the pixel grid.
+    pub center: Point<ScaledPixels>,
+    /// A circle's radius, or half of a square's side, in device pixels.
+    pub radius: ScaledPixels,
+    /// The fill color.
+    pub color: Hsla,
+    /// The outline.
+    pub shape: PointShape,
+}
+
+impl PointSprite {
+    /// Whether the sprite can paint anything.
+    fn is_visible(&self) -> bool {
+        let Self {
+            center,
+            radius,
+            color,
+            shape: _,
+        } = *self;
+        center.x.0.is_finite()
+            && center.y.0.is_finite()
+            && radius.0.is_finite()
+            && radius.0 > 0.
+            && color.a > 0.
+    }
+
+    /// The pixels the sprite can touch: its shape and half a pixel of anti-aliasing around it.
+    /// The shaders draw the same rectangle.
+    fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+        let extent = self.radius.0.max(0.5) + 0.5;
+        Bounds {
+            origin: point(
+                ScaledPixels(self.center.x.0 - extent),
+                ScaledPixels(self.center.y.0 - extent),
+            ),
+            size: size(ScaledPixels(2. * extent), ScaledPixels(2. * extent)),
+        }
+    }
+}
+
+/// One point as the renderers upload it. The layout is shared with the shaders.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+#[expect(missing_docs)]
+pub struct PointInstance {
+    pub center: Point<ScaledPixels>,
+    pub radius: ScaledPixels,
+    pub shape: PointShape,
+    pub content_mask: GpuContentMask,
+    pub color: Hsla,
+}
+
+/// The points of one [`crate::Window::paint_points`] call. They share a content mask and a place
+/// in the drawing order, and are drawn in the order they were given.
+#[derive(Debug, Clone)]
+pub struct PaintedPoints {
+    order: DrawOrder,
+    bounds: Bounds<ScaledPixels>,
+    content_mask: GpuContentMask,
+    /// Shared, so that replaying a cached view doesn't copy the points.
+    sprites: Rc<[PointSprite]>,
+}
+
+impl PaintedPoints {
+    /// Groups `sprites` to be painted within `content_mask`. Sprites that can't paint anything
+    /// are dropped: those with a center that isn't finite, a radius that isn't positive and
+    /// finite, or a fully transparent color.
+    pub fn new(
+        sprites: impl IntoIterator<Item = PointSprite>,
+        content_mask: GpuContentMask,
+    ) -> Self {
+        let mut bounds: Option<Bounds<ScaledPixels>> = None;
+        let sprites = sprites
+            .into_iter()
+            .filter(PointSprite::is_visible)
+            .inspect(|sprite| {
+                let painted = sprite.painted_bounds();
+                bounds = Some(bounds.map_or(painted, |bounds| bounds.join(&painted)));
+            })
+            .collect::<Rc<[_]>>();
+        Self {
+            order: 0,
+            bounds: bounds.unwrap_or_default(),
+            content_mask,
+            sprites,
+        }
+    }
+
+    /// The points, in paint order.
+    pub fn sprites(&self) -> &[PointSprite] {
+        &self.sprites
+    }
+
+    /// How many instances [`Self::append_to`] adds.
+    pub fn sprite_count(&self) -> usize {
+        self.sprites.len()
+    }
+
+    /// The clip shared by the points.
+    pub fn content_mask(&self) -> GpuContentMask {
+        self.content_mask
+    }
+
+    /// Appends one instance for each point, in paint order.
+    pub fn append_to(&self, instances: &mut Vec<PointInstance>) {
+        instances.extend(self.sprites.iter().map(|sprite| {
+            let PointSprite {
+                center,
+                radius,
+                color,
+                shape,
+            } = *sprite;
+            PointInstance {
+                center,
+                radius,
+                shape,
+                content_mask: self.content_mask,
+                color,
+            }
+        }));
+    }
+}
+
+impl From<PaintedPoints> for Primitive {
+    fn from(points: PaintedPoints) -> Self {
+        Primitive::Points(points)
     }
 }
 
@@ -2264,6 +2454,158 @@ mod tests {
         assert_eq!(scene.rounded_clips[2].radii.top_left, ScaledPixels(10.));
         scene.clear();
         assert!(scene.rounded_clips.is_empty());
+    }
+
+    fn point_sprite(x: f32) -> PointSprite {
+        PointSprite {
+            center: point(ScaledPixels(x), ScaledPixels(5.)),
+            radius: ScaledPixels(2.),
+            color: crate::red(),
+            shape: PointShape::Circle,
+        }
+    }
+
+    fn painted_points(x: f32) -> PaintedPoints {
+        PaintedPoints::new([point_sprite(x)], GpuContentMask::new(square(x - 5.)))
+    }
+
+    #[test]
+    fn points_keep_paint_order_and_batch_consecutive_calls() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(painted_points(5.));
+        scene.insert_primitive(painted_points(105.));
+        scene.insert_primitive(quad(0.));
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["quads (1)", "point runs (2)", "quads (1)"]
+        );
+        let mut instances = Vec::new();
+        for points in &scene.points {
+            points.append_to(&mut instances);
+        }
+        assert_eq!(
+            instances
+                .iter()
+                .map(|instance| instance.center.x.0)
+                .collect::<Vec<_>>(),
+            [5., 105.]
+        );
+
+        // Within a layer, points are drawn over underlines.
+        scene.clear();
+        scene.push_layer();
+        scene.insert_primitive(painted_points(5.));
+        scene.insert_primitive(underline(0.));
+        scene.pop_layer();
+        assert_eq!(
+            batch_labels(&mut scene),
+            ["underlines (1)", "point runs (1)"]
+        );
+    }
+
+    #[test]
+    fn points_that_cannot_paint_are_dropped() {
+        let valid = point_sprite(5.25);
+        let points = PaintedPoints::new(
+            [
+                PointSprite {
+                    center: point(ScaledPixels(f32::NAN), ScaledPixels(0.)),
+                    ..valid
+                },
+                PointSprite {
+                    radius: ScaledPixels(0.),
+                    ..valid
+                },
+                PointSprite {
+                    radius: ScaledPixels(f32::INFINITY),
+                    ..valid
+                },
+                PointSprite {
+                    color: Hsla::default(),
+                    ..valid
+                },
+                valid,
+            ],
+            GpuContentMask::new(square(0.)),
+        );
+        assert_eq!(points.sprites(), [valid]);
+        // The shape and half a pixel of anti-aliasing on every side.
+        assert_eq!(
+            points.bounds,
+            Bounds {
+                origin: point(ScaledPixels(2.75), ScaledPixels(2.5)),
+                size: size(ScaledPixels(5.), ScaledPixels(5.)),
+            }
+        );
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintedPoints::new([], GpuContentMask::new(square(0.))));
+        // Entirely outside the content mask.
+        scene.insert_primitive(PaintedPoints::new(
+            [point_sprite(50.)],
+            GpuContentMask::new(square(0.)),
+        ));
+        scene.finish();
+        assert!(scene.points.is_empty());
+    }
+
+    #[test]
+    fn points_follow_render_pass_boundaries_and_groups() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(painted_points(5.));
+        scene.insert_render_pass_boundary(begin_group(0.5));
+        scene.insert_primitive(painted_points(5.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.insert_render_pass_boundary(begin_group(0.));
+        scene.insert_primitive(painted_points(5.));
+        scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+        scene.finish();
+
+        assert_eq!(scene.points.len(), 2);
+        assert_eq!(
+            scene
+                .segments()
+                .map(|segment| segment
+                    .batches()
+                    .map(|batch| batch.label())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [
+                vec!["point runs (1)".to_string()],
+                vec!["point runs (1)".to_string()],
+                vec![],
+            ]
+        );
+    }
+
+    #[test]
+    fn replayed_points_share_sprites_and_rebase_their_clips() {
+        use crate::px;
+
+        let rounded = ContentMask::rounded(
+            Bounds::new(point(px(0.), px(0.)), size(px(10.), px(10.))),
+            Corners::all(px(5.)),
+        );
+        let mut clips = Vec::new();
+        let mask = rounded.scale_into(1., &mut clips);
+        let points = PaintedPoints::new([point_sprite(5.)], mask);
+        let ops: [PaintOperation; 1] = [PaintOperation::Primitive(points.clone().into())];
+
+        let mut scene = Scene::default();
+        scene.scale_content_mask(&rounded, 2.);
+        scene.replay_operations(&ops, &clips, &mut |_, _| {});
+        scene.finish();
+
+        let replayed = &scene.points[0];
+        assert_eq!(
+            (
+                replayed.content_mask.clip_start,
+                replayed.content_mask.clip_count
+            ),
+            (1, 1)
+        );
+        assert!(Rc::ptr_eq(&replayed.sprites, &points.sprites));
     }
 
     #[test]

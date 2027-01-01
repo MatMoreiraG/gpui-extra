@@ -5,8 +5,8 @@ use block2::RcBlock;
 use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, DevicePixels, GpuContentMask, PaintSurface, PaintedPath,
-    PrimitiveBatch, RenderPassBoundary, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale,
-    size,
+    PaintedPoints, PrimitiveBatch, RenderPassBoundary, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -316,6 +316,7 @@ pub struct MetalRenderer {
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    points_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -503,6 +504,15 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             Some(MTLBlendFactor::SourceAlpha),
         )?;
+        let points_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "points",
+            "point_vertex",
+            "point_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            Some(MTLBlendFactor::SourceAlpha),
+        )?;
         let monochrome_sprites_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -576,6 +586,7 @@ impl MetalRenderer {
             quads_pipeline_state,
             opaque_quads_pipeline_state,
             underlines_pipeline_state,
+            points_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
@@ -735,11 +746,12 @@ impl MetalRenderer {
         )?;
         let instance_bindings = write_instances(scene, &mut writer).with_context(|| {
             format!(
-                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
+                "writing instance data: {} paths, {} shadows, {} quads, {} underlines, {} points, {} mono, {} poly, {} surfaces",
                 scene.paths.len(),
                 scene.shadows.len(),
                 scene.quads.len(),
                 scene.underlines.len(),
+                scene.points.iter().map(PaintedPoints::sprite_count).sum::<usize>(),
                 scene.monochrome_sprites.len(),
                 scene.polychrome_sprites.len(),
                 scene.surfaces.len(),
@@ -964,6 +976,7 @@ impl MetalRenderer {
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
         let mut path_tile_cursor = 0;
+        let mut point_cursor = 0;
         for (segment, targets) in segments.zip(plan.segments) {
             // Borrows the backdrop textures only until the pass has started.
             let command_encoder = {
@@ -1081,6 +1094,18 @@ impl MetalRenderer {
                     }
                     PrimitiveBatch::Underlines(range) => {
                         self.draw_underlines(range, instance_bindings, &command_encoder)
+                    }
+                    PrimitiveBatch::Points(range) => {
+                        let points_start = point_cursor;
+                        point_cursor += scene.points[range]
+                            .iter()
+                            .map(PaintedPoints::sprite_count)
+                            .sum::<usize>();
+                        self.draw_points(
+                            points_start..point_cursor,
+                            instance_bindings,
+                            &command_encoder,
+                        )
                     }
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => self
                         .draw_monochrome_sprites(
@@ -1367,6 +1392,36 @@ impl MetalRenderer {
                 4,
                 underlines.len(),
                 underlines.start,
+            );
+        }
+    }
+
+    fn draw_points(
+        &self,
+        points: Range<usize>,
+        instance_bindings: &InstanceBindings,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    ) {
+        if points.is_empty() {
+            return;
+        }
+
+        command_encoder.setRenderPipelineState(&self.points_pipeline_state);
+        // SAFETY: The range counts the instances of the scene's point runs, which were uploaded in
+        // the same order with the shader's layout and slot.
+        // Metal retains the buffer, and writer.finish publishes its writes.
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_bindings.points.buffer),
+                instance_bindings.points.offset,
+                PointInputIndex::Points as usize,
+            );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                points.len(),
+                points.start,
             );
         }
     }
@@ -1719,6 +1774,7 @@ struct InstanceBindings {
     path_paints: InstanceBinding,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
+    points: InstanceBinding,
     monochrome_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
     surfaces: InstanceBinding,
@@ -1732,6 +1788,11 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
     for path in &scene.paths {
         path.append_to(&mut path_paints, &mut path_curves, &mut path_tiles);
     }
+    // Without points this neither allocates nor takes up buffer space.
+    let mut points = Vec::new();
+    for run in &scene.points {
+        run.append_to(&mut points);
+    }
     Ok(InstanceBindings {
         rounded_clips: writer.write(&scene.rounded_clips)?,
         quads: writer.write(&scene.quads)?,
@@ -1740,6 +1801,7 @@ fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<I
         path_paints: writer.write(&path_paints)?,
         shadows: writer.write(&scene.shadows)?,
         underlines: writer.write(&scene.underlines)?,
+        points: writer.write(&points)?,
         monochrome_sprites: writer.write(&scene.monochrome_sprites)?,
         polychrome_sprites: writer.write(&scene.polychrome_sprites)?,
         surfaces: writer.write_iter(scene.surfaces.iter().map(|surface| SurfaceBounds {
@@ -1914,6 +1976,11 @@ enum QuadInputIndex {
 #[repr(C)]
 enum UnderlineInputIndex {
     Underlines = 2,
+}
+
+#[repr(C)]
+enum PointInputIndex {
+    Points = 2,
 }
 
 #[repr(C)]
