@@ -837,6 +837,7 @@ pub(crate) struct FrameOracleSnapshot {
 /// Snapshot of prepaint progress for [`Window::transact`] rollback.
 struct PrepaintCheckpoint {
     records: FrameRecordsCheckpoint,
+    frame_deadlines: usize,
     dispatch_updates: usize,
     active_deferred_draws: usize,
     focus: Option<FocusId>,
@@ -848,6 +849,7 @@ impl PrepaintCheckpoint {
     fn begin(window: &mut Window) -> Self {
         Self {
             records: window.rendered_frame.records.checkpoint(),
+            frame_deadlines: window.frame_deadlines.len(),
             dispatch_updates: window.rendered_frame.dispatch_tree.pending_updates_len(),
             active_deferred_draws: window.rendered_frame.active_deferred_draws.len(),
             focus: window.rendered_frame.focus,
@@ -862,6 +864,7 @@ impl PrepaintCheckpoint {
     fn finish<T, E>(self, window: &mut Window, result: &Result<T, E>) {
         let Self {
             records,
+            frame_deadlines,
             dispatch_updates,
             active_deferred_draws,
             focus,
@@ -879,6 +882,7 @@ impl PrepaintCheckpoint {
             return;
         }
 
+        window.frame_deadlines.truncate(frame_deadlines);
         let freed = window.rendered_frame.records.rollback_checkpoint(records);
         window
             .rendered_frame
@@ -1256,6 +1260,9 @@ pub struct Window {
     next_native_view_id: NativeViewId,
     next_tooltip_id: TooltipId,
     tooltip_bounds: Option<TooltipBounds>,
+    frame_deadlines: Vec<(FrameRecordId, Instant)>,
+    frame_timer: Option<(Instant, Task<()>)>,
+    frame_timer_context: AsyncWindowContext,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
     dirty_views: FxHashSet<EntityId>,
     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
@@ -2448,6 +2455,9 @@ impl Window {
             focused_text_input: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             freed_records: FreedRecords::default(),
+            frame_deadlines: Vec::new(),
+            frame_timer: None,
+            frame_timer_context: AsyncWindowContext::new_context(cx.to_async(), handle),
             next_frame_callbacks,
             next_hitbox_id: HitboxId::FIRST,
             native_views: Vec::new(),
@@ -2571,6 +2581,7 @@ impl Window {
         let visibility = self.platform_window.visibility();
         if self.visibility != visibility {
             self.visibility = visibility;
+            self.update_frame_timer();
             #[cfg(feature = "profiler")]
             profiler::journal::record_window_visibility(self.handle.window_id(), visibility);
             self.visibility_observers
@@ -2986,6 +2997,61 @@ impl Window {
             Some(entity) => self.on_next_frame(move |_, cx| cx.notify(entity)),
             None => self.on_next_frame(|window, _| window.refresh()),
         }
+    }
+
+    /// Request a repaint on the first frame at or after `deadline`.
+    ///
+    /// Use the clock from [`App::background_executor`]. Only the earliest
+    /// request wakes the window. Request again on each draw that still needs
+    /// a future frame. Reusing cached paint preserves its requests.
+    ///
+    /// Hidden windows ignore new requests and suspend their pending timer
+    /// until visible again.
+    pub fn request_frame_at(&mut self, deadline: Instant) {
+        if !self.is_visible() {
+            return;
+        }
+        let owner = self.rendered_frame.records.current_id();
+        // During drawing, append only so a failed prepaint transaction can
+        // roll back its requests. Arm once we know which paint survived.
+        if !self.invalidator.not_drawing() {
+            self.frame_deadlines.push((owner, deadline));
+            return;
+        }
+        if let Some((last_owner, at)) = self.frame_deadlines.last_mut()
+            && *last_owner == owner
+        {
+            *at = (*at).min(deadline);
+        } else {
+            self.frame_deadlines.push((owner, deadline));
+        }
+        self.update_frame_timer();
+    }
+
+    fn update_frame_timer(&mut self) {
+        let deadline = if self.is_visible() {
+            self.frame_deadlines.iter().map(|&(_, at)| at).min()
+        } else {
+            None
+        };
+        if self.frame_timer.as_ref().map(|(at, _)| *at) == deadline {
+            return;
+        }
+        // Dropping the previous task cancels its timer.
+        self.frame_timer = deadline.map(|at| {
+            let task = self.frame_timer_context.spawn(async move |cx| {
+                let remaining = at.saturating_duration_since(cx.background_executor.now());
+                if !remaining.is_zero() {
+                    cx.background_executor.timer(remaining).await;
+                }
+                let _ = cx.update(|window, _| {
+                    window.frame_timer = None;
+                    window.frame_deadlines.clear();
+                    window.refresh();
+                });
+            });
+            (at, task)
+        });
     }
 
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
@@ -3966,6 +4032,12 @@ impl Window {
 
         self.sweep_freed_records(prev_root);
 
+        // A fresh draw replaces the root. Cached subtrees can keep their
+        // requests across draws, but only while their paint is still in use.
+        let records = &self.rendered_frame.records;
+        self.frame_deadlines
+            .retain(|&(id, _)| id == records.root() || records.is_reusable(id));
+
         // Must run before native views are reconciled below. Paint can't predict that change, so
         // redrawing for it would repeat every frame.
         let stale_hover_views = self.take_stale_hover_views(cx);
@@ -4057,6 +4129,7 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
+        self.update_frame_timer();
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
@@ -9055,6 +9128,104 @@ mod tests {
 
         cx.run_until_parked_with_frame();
         assert_eq!(renders.get(), rendered_before + 1);
+    }
+
+    #[gpui::test]
+    fn request_frame_at_coalesces_to_the_earliest_deadline(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.run_until_parked_with_frame();
+        let platform = cx.platform().expect_window(window.into());
+        let draws = platform.draw_count();
+        let now = cx.executor().now();
+        window
+            .update(cx, |_, window, _| {
+                for ms in [30, 10, 20, 10] {
+                    window.request_frame_at(now + Duration::from_millis(ms));
+                }
+            })
+            .unwrap();
+        cx.advance_clock(Duration::from_millis(9));
+        assert!(!cx.run_frame());
+        cx.advance_clock(Duration::from_millis(1));
+        assert!(cx.run_frame());
+        assert_eq!(platform.draw_count(), draws + 1);
+        cx.advance_clock(Duration::from_millis(20));
+        assert!(!cx.run_frame());
+    }
+
+    #[gpui::test]
+    fn request_frame_at_suspends_while_hidden(cx: &mut TestAppContext) {
+        use crate::WindowVisibility;
+        let window = cx.add_window(|_, _| EmptyView);
+        cx.run_until_parked_with_frame();
+        let platform = cx.platform().expect_window(window.into());
+        let now = cx.executor().now();
+        window
+            .update(cx, |_, window, _| {
+                window.request_frame_at(now + Duration::from_secs(1));
+            })
+            .unwrap();
+        platform.simulate_visibility_change(WindowVisibility::Hidden);
+        let wakes = platform.frame_wake_count();
+        cx.advance_clock(Duration::from_secs(1));
+        assert_eq!(platform.frame_wake_count(), wakes);
+        platform.simulate_visibility_change(WindowVisibility::Visible);
+        cx.run_until_parked();
+        assert!(cx.run_frame());
+
+        platform.simulate_visibility_change(WindowVisibility::Hidden);
+        window
+            .update(cx, |_, window, _| {
+                window.request_frame_at(now + Duration::from_secs(2));
+            })
+            .unwrap();
+        platform.simulate_visibility_change(WindowVisibility::Visible);
+        cx.advance_clock(Duration::from_secs(1));
+        assert!(!cx.run_frame());
+    }
+
+    #[gpui::test]
+    fn request_frame_at_follows_cached_paint(cx: &mut TestAppContext) {
+        struct Child(Option<super::Instant>);
+        impl Render for Child {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                if let Some(deadline) = self.0.take() {
+                    window.request_frame_at(deadline);
+                }
+                Empty
+            }
+        }
+        struct Root(Option<Entity<Child>>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().children(
+                    self.0
+                        .clone()
+                        .map(|child| child.cached(StyleRefinement::default())),
+                )
+            }
+        }
+
+        for remove in [false, true] {
+            let deadline = cx.executor().now() + Duration::from_secs(1);
+            let window = cx.add_window(|_, cx| Root(Some(cx.new(|_| Child(Some(deadline))))));
+            cx.run_until_parked_with_frame();
+            let platform = cx.platform().expect_window(window.into());
+            window
+                .update(cx, |root, _, cx| {
+                    if remove {
+                        root.0 = None;
+                    }
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked_with_frame();
+            cx.advance_clock(Duration::from_secs(1));
+            assert_eq!(platform.frame_scheduled(), !remove);
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        }
     }
 
     #[gpui::test]
