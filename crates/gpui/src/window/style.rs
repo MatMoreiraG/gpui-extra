@@ -25,16 +25,20 @@ impl Style {
             cx.set_global(DebugBelow)
         }
 
-        #[cfg(debug_assertions)]
-        if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
-        }
-
         let rem_size = window.rem_size();
         let corner_radii = self
             .corner_radii
             .to_pixels(rem_size)
             .clamp_radii_for_quad_size(bounds.size);
+
+        if self.backdrop_blur.0 > 0. {
+            window.paint_backdrop_blur(bounds, corner_radii, self.backdrop_blur);
+        }
+
+        #[cfg(debug_assertions)]
+        if self.debug || cx.has_global::<DebugBelow>() {
+            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
+        }
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 

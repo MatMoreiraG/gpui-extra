@@ -122,21 +122,25 @@ impl InstanceBufferPool {
 struct BackdropTargets {
     textures: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    scratch: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
 impl BackdropTargets {
     fn prepare(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
+        library: &ProtocolObject<dyn MTLLibrary>,
         target: &ProtocolObject<dyn MTLTexture>,
-        boundaries: usize,
+        scene: &Scene,
     ) -> Result<()> {
         if self.textures.first().is_some_and(|texture| {
             texture.width() != target.width() || texture.height() != target.height()
         }) {
             self.textures.clear();
+            self.scratch = None;
         }
-        while self.textures.len() < boundaries.min(2) {
+        let allocate = || {
             let descriptor = MTLTextureDescriptor::new();
             // SAFETY: These are the dimensions of a valid render target on this device.
             unsafe {
@@ -146,25 +150,48 @@ impl BackdropTargets {
             descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
             descriptor.setStorageMode(MTLStorageMode::Private);
-            self.textures.push(
-                device
-                    .newTextureWithDescriptor(&descriptor)
-                    .context("allocating backdrop texture")?,
-            );
+            device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating backdrop texture")
+        };
+        while self.textures.len() < (scene.segments().len() - 1).min(2) {
+            self.textures.push(allocate()?);
+        }
+        if scene
+            .segments()
+            .any(|segment| matches!(segment.boundary, Some(RenderPassBoundary::BackdropBlur(_))))
+        {
+            if self.scratch.is_none() {
+                self.scratch = Some(allocate()?);
+            }
+            if self.blur_pipeline.is_none() {
+                self.blur_pipeline = Some(build_pipeline_state(
+                    device,
+                    library,
+                    "backdrop_blur",
+                    "backdrop_vertex",
+                    "backdrop_blur_fragment",
+                    MTLPixelFormat::BGRA8Unorm,
+                    None,
+                )?);
+            }
         }
         Ok(())
     }
 
-    /// Composite the previous pass at full size with blending and depth writes
-    /// disabled. The encoder is fresh and no opaque quads have been submitted.
+    /// Leave the final encoder open for the segment's opaque prepass.
     fn apply_boundary(
         &self,
         boundary: RenderPassBoundary,
         source: &ProtocolObject<dyn MTLTexture>,
-        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
-    ) {
+        target: &ProtocolObject<dyn MTLTexture>,
+        begin: impl Fn(
+            &ProtocolObject<dyn MTLTexture>,
+        ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
         match boundary {
             RenderPassBoundary::Backdrop => {
+                let encoder = begin(target)?;
                 encoder.setRenderPipelineState(&self.pipeline);
                 // SAFETY: The fragment shader reads the previous segment at slot
                 // zero. Metal retains it, and the vertex shader uses no buffers.
@@ -176,6 +203,43 @@ impl BackdropTargets {
                         3,
                     );
                 }
+                Ok(encoder)
+            }
+            RenderPassBoundary::BackdropBlur(blur) => {
+                let scratch = self.scratch.as_deref().context("missing blur texture")?;
+                let pipeline = self
+                    .blur_pipeline
+                    .as_deref()
+                    .context("missing blur pipeline")?;
+                let draw = |encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+                            input: &ProtocolObject<dyn MTLTexture>,
+                            params: &gpui::BackdropBlurPass| {
+                    encoder.setRenderPipelineState(pipeline);
+                    // SAFETY: Metal copies the 1600 bytes matching BlurParams.
+                    // Both inputs are live, distinct from the render target,
+                    // and the full-screen triangle needs no vertex buffers.
+                    unsafe {
+                        encoder.setFragmentBytes_length_atIndex(
+                            ptr::NonNull::from(params).cast(),
+                            mem::size_of_val(params),
+                            0,
+                        );
+                        encoder.setFragmentTexture_atIndex(Some(input), 0);
+                        encoder.setFragmentTexture_atIndex(Some(source), 1);
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            3,
+                        );
+                    }
+                };
+                let [horizontal, vertical] = blur.shader_passes();
+                let first = begin(scratch)?;
+                draw(&first, source, &horizontal);
+                first.endEncoding();
+                let second = begin(target)?;
+                draw(&second, scratch, &vertical);
+                Ok(second)
             }
         }
     }
@@ -811,6 +875,8 @@ impl MetalRenderer {
             if self.backdrop.is_none() {
                 self.backdrop = Some(BackdropTargets {
                     textures: Vec::new(),
+                    blur_pipeline: None,
+                    scratch: None,
                     pipeline: build_pipeline_state(
                         &self.device,
                         &self.library,
@@ -825,7 +891,7 @@ impl MetalRenderer {
             self.backdrop
                 .as_mut()
                 .context("missing backdrop")?
-                .prepare(&self.device, texture, segments.len() - 1)?;
+                .prepare(&self.device, &self.library, texture, scene)?;
         }
         let depth_scale = quad_depth_scale(scene.quads.len());
         let mut path_tile_cursor = 0;
@@ -839,26 +905,31 @@ impl MetalRenderer {
                     .context("missing backdrop target")?
                     .textures[index % 2]
             };
-            let command_encoder = new_command_encoder_for_texture(
-                &command_buffer,
-                target,
-                &depth_texture,
-                viewport_size,
-                MTLClearColor {
-                    red: 0.,
-                    green: 0.,
-                    blue: 0.,
-                    alpha,
-                },
-            )?;
-            if let Some(boundary) = segment.boundary {
+            let begin = |target: &ProtocolObject<dyn MTLTexture>| {
+                new_command_encoder_for_texture(
+                    &command_buffer,
+                    target,
+                    &depth_texture,
+                    viewport_size,
+                    MTLClearColor {
+                        red: 0.,
+                        green: 0.,
+                        blue: 0.,
+                        alpha,
+                    },
+                )
+            };
+            let command_encoder = if let Some(boundary) = segment.boundary {
                 let backdrop = self.backdrop.as_ref().context("missing backdrop source")?;
                 backdrop.apply_boundary(
                     boundary,
                     &backdrop.textures[(index - 1) % 2],
-                    &command_encoder,
-                );
-            }
+                    target,
+                    begin,
+                )?
+            } else {
+                begin(target)?
+            };
             // SAFETY: Metal copies both values, which match every vertex shader's
             // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
             unsafe {

@@ -11,7 +11,7 @@ use log::warn;
 #[cfg(not(target_family = "wasm"))]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use smallvec::SmallVec;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
@@ -83,6 +83,8 @@ struct DepthTexture {
 struct BackdropTargets {
     views: Vec<wgpu::TextureView>,
     blitter: wgpu::util::TextureBlitter,
+    blur_pipeline: OnceCell<wgpu::RenderPipeline>,
+    scratch: OnceCell<wgpu::TextureView>,
 }
 
 impl BackdropTargets {
@@ -104,22 +106,59 @@ impl BackdropTargets {
             .is_some_and(|view| view.texture().size() != size)
         {
             self.views.clear();
+            self.scratch.take();
         }
         while self.views.len() < boundaries.min(2) {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("backdrop"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            self.views.push(texture.create_view(&Default::default()));
+            self.views.push(Self::texture(device, format, size));
         }
+    }
+
+    fn texture(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        size: wgpu::Extent3d,
+    ) -> wgpu::TextureView {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        texture.create_view(&Default::default())
+    }
+
+    fn blur_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        // This pass uses only uniforms and sampled textures, including on WebGL.
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("backdrop_blur"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop_blur.wgsl").into()),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("backdrop_blur"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_blur"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_blur"),
+                targets: &[Some(format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
     }
 
     /// Encode the effect before the segment's depth clear and opaque prepass.
@@ -127,13 +166,73 @@ impl BackdropTargets {
     fn apply_boundary(
         &self,
         boundary: RenderPassBoundary,
-        device: &wgpu::Device,
+        resources: &WgpuResources,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
         target: &wgpu::TextureView,
     ) {
+        use wgpu::util::DeviceExt as _;
+        let device = &resources.device;
         match boundary {
             RenderPassBoundary::Backdrop => self.blitter.copy(device, encoder, source, target),
+            RenderPassBoundary::BackdropBlur(blur) => {
+                let format = source.texture().format();
+                let pipeline = self
+                    .blur_pipeline
+                    .get_or_init(|| Self::blur_pipeline(device, format));
+                let scratch = self
+                    .scratch
+                    .get_or_init(|| Self::texture(device, format, source.texture().size()));
+                let [horizontal, vertical] = blur.shader_passes();
+                for (input, output, params) in
+                    [(source, scratch, &horizontal), (scratch, target, &vertical)]
+                {
+                    // Each encoded pass needs distinct uniforms until submission.
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("backdrop_blur_params"),
+                        contents: bytemuck::cast_slice(params.as_slice()),
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("backdrop_blur"),
+                        layout: &pipeline.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(input),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::TextureView(source),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::Sampler(&resources.atlas_sampler),
+                            },
+                        ],
+                    });
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("backdrop_blur"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: output,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                            depth_slice: None,
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+            }
         }
     }
 }
@@ -1580,6 +1679,8 @@ impl WgpuRendererCore {
                 Box::new(BackdropTargets {
                     views: Vec::new(),
                     blitter: wgpu::util::TextureBlitter::new(device, format),
+                    blur_pipeline: OnceCell::new(),
+                    scratch: OnceCell::new(),
                 })
             });
             backdrop.prepare(device, format, size, segments.len() - 1);
@@ -1616,7 +1717,7 @@ impl WgpuRendererCore {
                 let backdrop = self.backdrop.as_ref().context("missing backdrop source")?;
                 backdrop.apply_boundary(
                     boundary,
-                    &self.resources.device,
+                    &self.resources,
                     &mut encoder,
                     &backdrop.views[(index - 1) % 2],
                     target,
@@ -3101,6 +3202,56 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    #[test]
+    fn backdrop_blur_shader_validates_without_storage_buffers() {
+        validate_wgsl(
+            include_str!("backdrop_blur.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn backdrop_blur_filters_only_earlier_pixels_inside_the_mask() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let size = device_size(96, 96);
+        for radius in [3., 12.] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 96., 96., gpui::red()));
+            // Blue lies outside both the element and its mask.
+            scene.insert_primitive(solid_quad(0., 0., 96., 24., gpui::blue()));
+            scene.insert_primitive(solid_quad(0., 0., 24., 96., gpui::blue()));
+            let mut blur = gpui::BackdropBlur {
+                bounds: solid_quad(24., 24., 72., 72., gpui::red()).bounds,
+                content_mask: solid_quad(24., 24., 60., 72., gpui::red()).content_mask,
+                corner_radii: Corners::default(),
+                radius: ScaledPixels(radius),
+                opacity: 0.5,
+            };
+            blur.corner_radii.top_left = ScaledPixels(16.);
+            scene.insert_render_pass_boundary(RenderPassBoundary::BackdropBlur(blur));
+            scene.insert_primitive(solid_quad(48., 24., 4., 4., gpui::white()));
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, size)?;
+            let pixel = |x: usize, y: usize| image.pixels()[y * 96 + x];
+            assert_eq!(pixel(24, 24), [0, 0, 255, 255]);
+            assert_eq!(pixel(84, 24), [0, 0, 255, 255]);
+            assert_eq!(pixel(48, 24), [255, 255, 255, 255]);
+            // Green occurs only in the white foreground quad. It must not
+            // spread to the backdrop even with the opaque prepass enabled.
+            assert_eq!(pixel(47, 24)[1], 0);
+            // At the boundary a half-opacity Gaussian mixes in just under 25% blue.
+            for [blue, green, red, alpha] in [pixel(24, 95), pixel(83, 24)] {
+                assert!((53..=63).contains(&blue), "radius={radius}, blue={blue}");
+                assert_eq!((green, alpha), (0, 255));
+                assert!((blue as i32 + red as i32 - 255).abs() <= 1);
+            }
+            let tail = pixel(32, 95)[0];
+            assert_eq!(tail > 20, radius == 12.);
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

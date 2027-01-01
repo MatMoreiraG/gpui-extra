@@ -77,6 +77,112 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// A Gaussian filter of the color painted before an element, in device pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct BackdropBlur {
+    /// The original shape, before clipping.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Clips the filtered output only.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Corner radii of the original shape.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// Gaussian standard deviation, as in CSS blur().
+    pub radius: ScaledPixels,
+    /// Fraction of the original color replaced by the filtered color.
+    pub opacity: f32,
+}
+
+/// Four float4s for bounds, clip edges, corners and filter parameters, then
+/// up to 96 pairs of Gaussian taps. Identical uniform layout on all backends.
+#[doc(hidden)]
+pub type BackdropBlurPass = [[f32; 4]; 100];
+
+impl BackdropBlur {
+    fn key(&self) -> impl Eq {
+        let Self {
+            bounds,
+            content_mask,
+            corner_radii,
+            radius,
+            opacity,
+        } = *self;
+        (
+            bounds,
+            content_mask,
+            corner_radii,
+            radius,
+            gpui_util::canonical_float_bits(opacity),
+        )
+    }
+
+    /// Horizontal and vertical shader uniforms. Only the vertical pass clips
+    /// to the shape. Its input needs extra rows above and below the clip.
+    #[doc(hidden)]
+    pub fn shader_passes(&self) -> [BackdropBlurPass; 2] {
+        let Self {
+            bounds,
+            content_mask,
+            corner_radii,
+            radius,
+            opacity,
+        } = *self;
+        let clip = bounds.intersect(&content_mask.bounds);
+        let mut vertical = [[0.; 4]; 100];
+        vertical[0] = [
+            bounds.left().0,
+            bounds.top().0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+        ];
+        vertical[1] = [clip.left().0, clip.top().0, clip.right().0, clip.bottom().0];
+        vertical[2] = [
+            corner_radii.top_left.0,
+            corner_radii.top_right.0,
+            corner_radii.bottom_right.0,
+            corner_radii.bottom_left.0,
+        ];
+
+        // Truncate at three sigma. Above 64 device pixels widen the sample
+        // spacing to keep the full extent with a bounded number of reads.
+        let sigma = radius.0.max(f32::MIN_POSITIVE);
+        let spacing = (sigma / 64.).max(1.);
+        let support = (3. * (sigma / spacing)).ceil() as usize;
+        let weight = |i: usize| (-0.5 * (i as f32 * spacing / sigma).powi(2)).exp();
+        let mut total = 1.;
+        let mut count = 0;
+        for i in (1..=support).step_by(2) {
+            // Linear filtering combines adjacent taps at their weighted mean.
+            let first = weight(i);
+            let second = if i < support { weight(i + 1) } else { 0. };
+            let pair = first + second;
+            if pair == 0. {
+                break;
+            }
+            let distance = (i as f32 + second / pair) * spacing;
+            vertical[4 + count] = [0., distance, pair, 0.];
+            count += 1;
+            total += 2. * pair;
+        }
+        vertical[3] = [1. / total, count as f32, opacity, 1.];
+        let mut horizontal = vertical;
+        horizontal[1][1] -= support as f32 * spacing;
+        horizontal[1][3] += support as f32 * spacing;
+        horizontal[3][3] = 0.;
+        for tap in &mut horizontal[4..4 + count] {
+            tap.swap(0, 1);
+        }
+        [horizontal, vertical]
+    }
+}
+
+impl PartialEq for BackdropBlur {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for BackdropBlur {}
+
 /// Work between two ordered segments. Recorded operations contain only the
 /// request, never a texture or frame index, so cached views sample fresh pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +192,8 @@ pub enum RenderPassBoundary {
     /// Effect variants can process this input into the next target here.
     /// The renderer may recycle the input after encoding the boundary.
     Backdrop,
+    /// Filter the accumulated color before drawing the next segment.
+    BackdropBlur(BackdropBlur),
 }
 
 /// Absolute positions in the uploaded instance arrays. Draw orders and atlas

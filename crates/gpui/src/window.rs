@@ -5118,6 +5118,37 @@ impl Window {
         self.rendered_frame.active_deferred_draws.push(draw_id);
     }
 
+    /// Blur the pixels already painted behind a rounded rectangle. The radius is
+    /// the Gaussian standard deviation in logical pixels. Call during paint,
+    /// before painting the element itself.
+    pub fn paint_backdrop_blur(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        radius: Pixels,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let radius = radius.scale(self.scale_factor());
+        let opacity = self.element_opacity().clamp(0., 1.);
+        if !radius.0.is_finite() || radius.0 <= 0. || opacity == 0. {
+            return;
+        }
+        let snapped = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        if snapped.intersect(&content_mask.bounds).is_empty() {
+            return;
+        }
+        self.paint_render_pass_boundary(crate::RenderPassBoundary::BackdropBlur(
+            crate::BackdropBlur {
+                bounds: snapped,
+                content_mask,
+                corner_radii: self.snap_corner_radii(corner_radii, bounds.size, snapped.size),
+                radius,
+                opacity,
+            },
+        ));
+    }
+
     /// Ends the current render pass here, including inside a cached view or layer.
     /// The next pass can sample everything painted so far. Call only during paint.
     pub fn paint_render_pass_boundary(&mut self, boundary: crate::RenderPassBoundary) {
@@ -11856,6 +11887,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_backdrop_blur_respects_scale_mask_and_opacity(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(4.), px(8.)), size(px(40.), px(24.)));
+            let corners = Corners::all(px(4.));
+            let mask = ContentMask {
+                bounds: Bounds::new(point(px(16.), px(12.)), size(px(20.), px(16.))),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                let before = window.flatten_painted_scene().segments().len();
+                window.paint_backdrop_blur(bounds, corners, px(0.));
+                window.paint_backdrop_blur(Bounds::default(), corners, px(3.));
+                window.with_element_opacity(Some(0.), |window| {
+                    window.paint_backdrop_blur(bounds, corners, px(12.));
+                });
+                assert_eq!(window.flatten_painted_scene().segments().len(), before);
+                window.with_element_opacity(Some(0.5), |window| {
+                    window.paint_backdrop_blur(bounds, corners, px(12.));
+                });
+                let scale = window.scale_factor();
+                let segments = window.flatten_painted_scene().segments();
+                assert_eq!(segments.len(), before + 1);
+                let Some(crate::RenderPassBoundary::BackdropBlur(blur)) =
+                    segments.last().unwrap().boundary
+                else {
+                    panic!("missing blur")
+                };
+                assert_eq!(blur.bounds, bounds.scale(scale));
+                assert_eq!(blur.corner_radii, corners.scale(scale));
+                assert_eq!(blur.content_mask, mask.scale(scale));
+                assert_eq!(blur.radius, px(12.).scale(scale));
+                assert_eq!(blur.opacity, 0.5);
+            });
+        });
+    }
+
+    #[gpui::test]
     fn test_empty_shadow_bounds_are_not_painted(cx: &mut TestAppContext) {
         test_paint_at_scales(cx, |window| {
             let shadow = crate::BoxShadow::new(px(0.25), px(0.5), crate::red()).blur_radius(px(4.));
@@ -12613,6 +12680,44 @@ mod tests {
                 window.draw(cx);
                 assert_eq!(window.rendered_frame.scene.quads.len(), 1);
                 assert_eq!(window.rendered_frame.window_control_hitboxes.len(), 1);
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn cached_backdrop_blur_precedes_the_elements_own_paint(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, cx| {
+            let panel = fn_view(cx, |_, _| {
+                div()
+                    .size_full()
+                    .backdrop_blur(px(3.))
+                    .opacity(0.5)
+                    .bg(crate::white())
+                    .into_any_element()
+            });
+            FnView(Box::new(move |_, _| {
+                div()
+                    .size_full()
+                    .bg(crate::red())
+                    .child(cached_box(&panel, 40.))
+                    .into_any_element()
+            }))
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            for _ in 0..2 {
+                window.draw(cx);
+                let mut segments = window.rendered_frame.scene.segments();
+                assert_eq!(segments.len(), 2);
+                assert_eq!(segments.next().unwrap().quads(), 0..1);
+                let foreground = segments.next().unwrap();
+                assert_eq!(foreground.quads(), 1..2);
+                let Some(crate::RenderPassBoundary::BackdropBlur(blur)) = foreground.boundary
+                else {
+                    panic!("missing blur");
+                };
+                assert_eq!(blur.radius, px(3.).scale(window.scale_factor()));
+                assert_eq!(blur.opacity, 0.5);
             }
         })
         .unwrap();
