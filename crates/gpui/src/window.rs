@@ -9130,11 +9130,21 @@ mod tests {
         assert_eq!(renders.get(), rendered_before + 1);
     }
 
+    // Each successful presentation schedules one compositor tick, even when idle.
+    #[track_caller]
+    fn consume_compositor_callback(platform: &crate::TestWindow) {
+        let draws = platform.draw_count();
+        assert!(platform.simulate_scheduled_frame());
+        assert_eq!(platform.draw_count(), draws);
+        assert!(!platform.frame_scheduled());
+    }
+
     #[gpui::test]
     fn request_frame_at_coalesces_to_the_earliest_deadline(cx: &mut TestAppContext) {
         let window = cx.add_window(|_, _| EmptyView);
         cx.run_until_parked_with_frame();
         let platform = cx.platform().expect_window(window.into());
+        consume_compositor_callback(&platform);
         let draws = platform.draw_count();
         let now = cx.executor().now();
         window
@@ -9149,6 +9159,7 @@ mod tests {
         cx.advance_clock(Duration::from_millis(1));
         assert!(cx.run_frame());
         assert_eq!(platform.draw_count(), draws + 1);
+        consume_compositor_callback(&platform);
         cx.advance_clock(Duration::from_millis(20));
         assert!(!cx.run_frame());
     }
@@ -9159,6 +9170,7 @@ mod tests {
         let window = cx.add_window(|_, _| EmptyView);
         cx.run_until_parked_with_frame();
         let platform = cx.platform().expect_window(window.into());
+        consume_compositor_callback(&platform);
         let now = cx.executor().now();
         window
             .update(cx, |_, window, _| {
@@ -9166,12 +9178,17 @@ mod tests {
             })
             .unwrap();
         platform.simulate_visibility_change(WindowVisibility::Hidden);
+        let draws = platform.draw_count();
         let wakes = platform.frame_wake_count();
         cx.advance_clock(Duration::from_secs(1));
         assert_eq!(platform.frame_wake_count(), wakes);
+        assert!(!cx.run_frame());
+        assert_eq!(platform.draw_count(), draws);
         platform.simulate_visibility_change(WindowVisibility::Visible);
         cx.run_until_parked();
         assert!(cx.run_frame());
+        assert_eq!(platform.draw_count(), draws + 1);
+        consume_compositor_callback(&platform);
 
         platform.simulate_visibility_change(WindowVisibility::Hidden);
         window
@@ -9220,8 +9237,11 @@ mod tests {
                 })
                 .unwrap();
             cx.run_until_parked_with_frame();
+            consume_compositor_callback(&platform);
+            let draws = platform.draw_count();
             cx.advance_clock(Duration::from_secs(1));
-            assert_eq!(platform.frame_scheduled(), !remove);
+            assert_eq!(platform.simulate_scheduled_frame(), !remove);
+            assert_eq!(platform.draw_count(), draws + usize::from(!remove));
             window
                 .update(cx, |_, window, _| window.remove_window())
                 .unwrap();
