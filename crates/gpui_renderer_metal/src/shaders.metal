@@ -1416,7 +1416,7 @@ PreparedBackground prepare_background(Background background) {
   prepared.tag = background.tag;
   prepared.color1 = float4(0.0);
 
-  if (background.tag == 1u) {
+  if (background.tag == 1u || background.tag == 4u) {
     prepared.color0 = hsla_to_rgba(background.colors[0].color);
     prepared.color1 = hsla_to_rgba(background.colors[1].color);
     // Interpolating in Oklab means converting the endpoints once rather
@@ -1441,6 +1441,34 @@ float dither_offset(float2 position) {
   return (float(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+float4 finish_gradient(PreparedBackground prepared, bool oklab, float t,
+                       float2 position) {
+  float4 color = mix(prepared.color0, prepared.color1, t);
+  if (oklab) {
+    color = oklab_to_srgb(color);
+  }
+
+  // Dither to reduce banding in gradients (especially dark/alpha).
+  float dither = dither_offset(position);
+  color.rgb += dither * 1.0 / 255.0;
+  color.a += dither * 1.5 / 255.0;
+  return color;
+}
+
+// The color of a linear or radial gradient at `progress` along it.
+float4 gradient_color(PreparedBackground prepared, Background background,
+                      float progress, float2 position) {
+  float start = background.colors[0].percentage;
+  float end = background.colors[1].percentage;
+  float t = 0.0;
+  if (end > start) {
+    t = saturate((progress - start) / (end - start));
+  } else {
+    t = step(start, progress);
+  }
+  return finish_gradient(prepared, background.color_space == 1u, t, position);
+}
+
 float4 background_color(PreparedBackground prepared, Background background,
                         Bounds_ScaledPixels bounds, float2 position) {
   float4 color = prepared.color0;
@@ -1458,27 +1486,27 @@ float4 background_color(PreparedBackground prepared, Background background,
                       (M_PI_F / 180.0);
       float2 direction = float2(cos(radians), sin(radians));
       float extent = dot(abs(direction), size);
-      float t = 0.0;
       if (extent > 0.0) {
         float2 center = origin + size * 0.5;
         float progress = 0.5 + dot(position - center, direction) / extent;
-        float start = background.colors[0].percentage;
-        float end = background.colors[1].percentage;
-        if (end > start) {
-          t = saturate((progress - start) / (end - start));
-        } else {
-          t = step(start, progress);
-        }
+        color = gradient_color(prepared, background, progress, position);
+      } else {
+        color = finish_gradient(prepared, background.color_space == 1u, 0.0,
+                                position);
       }
-      color = mix(prepared.color0, prepared.color1, t);
-      if (background.color_space == 1u) {
-        color = oklab_to_srgb(color);
+      break;
+    }
+    case 4: {
+      // radial gradient
+      float2 center =
+          origin + float2(background.solid.h, background.solid.s) * size;
+      float2 radii = float2(background.solid.l, background.solid.a) * size;
+      // An ellipse without an area leaves every pixel beyond it.
+      float progress = 1e30;
+      if (all(radii > 0.0)) {
+        progress = length((position - center) / radii);
       }
-
-      // Dither to reduce banding in gradients (especially dark/alpha).
-      float dither = dither_offset(position);
-      color.rgb += dither * 1.0 / 255.0;
-      color.a += dither * 1.5 / 255.0;
+      color = gradient_color(prepared, background, progress, position);
       break;
     }
     case 2: {

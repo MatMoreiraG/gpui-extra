@@ -3407,7 +3407,7 @@ mod tests {
     use gpui::{
         BorderStyle, ColorSpace, Corners, Edges, GpuContentMask, Hsla, MonochromeSprite, PathCurve,
         PathPaint, PathTile, Point, PolychromeSprite, Quad, Shadow, Size, SubpixelSprite,
-        Underline, linear_color_stop, linear_gradient,
+        Underline, linear_color_stop, linear_gradient, radial_gradient,
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
@@ -3990,6 +3990,28 @@ mod tests {
                 31.0_f32.to_bits(),
                 32.0_f32.to_bits(),
                 33.0_f32.to_bits(),
+            ]
+        );
+
+        // `load_quad_solid` reads a radial gradient's ellipse from words 14 to 17.
+        let stop = linear_color_stop(Hsla::default(), 0.0);
+        let radial = Quad {
+            background: radial_gradient(
+                gpui::point(34.0, 35.0),
+                gpui::size(36.0, 37.0),
+                [stop, stop],
+            ),
+            ..quad
+        };
+        let bytes = unsafe { WgpuRendererCore::instance_bytes(std::slice::from_ref(&radial)) };
+        let words: &[u32] = bytemuck::cast_slice(bytes);
+        assert_eq!(
+            &words[14..18],
+            &[
+                34.0_f32.to_bits(),
+                35.0_f32.to_bits(),
+                36.0_f32.to_bits(),
+                37.0_f32.to_bits(),
             ]
         );
     }

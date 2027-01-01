@@ -1,3 +1,4 @@
+use crate::{Point, Size};
 use anyhow::{Context as _, bail};
 use gpui_util::canonical_float_bits;
 use schemars::{JsonSchema, json_schema};
@@ -757,6 +758,7 @@ pub(crate) enum BackgroundTag {
     LinearGradient = 1,
     PatternSlash = 2,
     Checkerboard = 3,
+    RadialGradient = 4,
 }
 
 /// A color space for color interpolation.
@@ -783,12 +785,15 @@ impl Display for ColorSpace {
     }
 }
 
-/// A background color, which can be either a solid color or a linear gradient.
+/// A background color, which can be either a solid color, a gradient or a pattern.
 #[derive(Clone, Copy, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "SerializedBackground", into = "SerializedBackground")]
 #[repr(C)]
 pub struct Background {
     pub(crate) tag: BackgroundTag,
     pub(crate) color_space: ColorSpace,
+    /// The color of a solid fill or a pattern. A radial gradient has none and keeps its
+    /// [`RadialEllipse`] here instead.
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
@@ -815,6 +820,128 @@ impl std::fmt::Debug for Background {
                 "Checkerboard({:?}, {})",
                 self.solid, self.gradient_angle_or_pattern_height
             ),
+            BackgroundTag::RadialGradient => write!(
+                f,
+                "RadialGradient({:?}, {:?}, {:?})",
+                RadialEllipse::from_solid(self.solid),
+                self.colors[0],
+                self.colors[1]
+            ),
+        }
+    }
+}
+
+/// Where a radial gradient sits, as fractions of the box it fills.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
+struct RadialEllipse {
+    center_x: f32,
+    center_y: f32,
+    radius_x: f32,
+    radius_y: f32,
+}
+
+impl RadialEllipse {
+    /// Stores the ellipse in the four floats of [`Background::solid`], which a radial
+    /// gradient doesn't otherwise use, so that quads don't grow. Shaders read the center
+    /// from `solid.h` and `solid.s`, and the radii from `solid.l` and `solid.a`.
+    fn into_solid(self) -> Hsla {
+        let Self {
+            center_x,
+            center_y,
+            radius_x,
+            radius_y,
+        } = self;
+        Hsla {
+            h: center_x,
+            s: center_y,
+            l: radius_x,
+            a: radius_y,
+        }
+    }
+
+    fn from_solid(solid: Hsla) -> Self {
+        let Hsla { h, s, l, a } = solid;
+        Self {
+            center_x: h,
+            center_y: s,
+            radius_x: l,
+            radius_y: a,
+        }
+    }
+}
+
+/// A background color, which can be either a solid color, a gradient or a pattern.
+// The serialized form of `Background`. It names a radial gradient's ellipse, which
+// would not survive being written as the color whose floats it occupies.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename = "Background")]
+struct SerializedBackground {
+    tag: BackgroundTag,
+    color_space: ColorSpace,
+    solid: Hsla,
+    gradient_angle_or_pattern_height: f32,
+    colors: [LinearColorStop; 2],
+    pad: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ellipse: Option<RadialEllipse>,
+}
+
+impl From<Background> for SerializedBackground {
+    fn from(background: Background) -> Self {
+        let Background {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+        } = background;
+        let (solid, ellipse) = match tag {
+            BackgroundTag::RadialGradient => {
+                (Hsla::default(), Some(RadialEllipse::from_solid(solid)))
+            }
+            BackgroundTag::Solid
+            | BackgroundTag::LinearGradient
+            | BackgroundTag::PatternSlash
+            | BackgroundTag::Checkerboard => (solid, None),
+        };
+        Self {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+            ellipse,
+        }
+    }
+}
+
+impl From<SerializedBackground> for Background {
+    fn from(serialized: SerializedBackground) -> Self {
+        let SerializedBackground {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
+            ellipse,
+        } = serialized;
+        let solid = match tag {
+            BackgroundTag::RadialGradient => ellipse.unwrap_or_default().into_solid(),
+            BackgroundTag::Solid
+            | BackgroundTag::LinearGradient
+            | BackgroundTag::PatternSlash
+            | BackgroundTag::Checkerboard => solid,
+        };
+        Self {
+            tag,
+            color_space,
+            solid,
+            gradient_angle_or_pattern_height,
+            colors,
+            pad,
         }
     }
 }
@@ -910,7 +1037,39 @@ pub fn linear_gradient(
     }
 }
 
-/// A color stop in a linear gradient.
+/// Creates a two-stop radial gradient background with an elliptical shape.
+///
+/// `center` and `radii` are fractions of the box being filled: the center is measured
+/// from its top left corner, and the radii are fractions of its width and height. A
+/// center of `point(0.5, 0.5)` with radii of `size(0.5, 0.5)` is an ellipse that touches
+/// all four edges. Stop position `0.` is the center and `1.` is the ellipse.
+///
+/// Colors interpolate between the stops and extend unchanged outside them. If the
+/// second stop is at or before the first, the color switches from the first to the
+/// second at the first's position. If either radius is not positive, the whole box
+/// takes the second stop's color.
+///
+/// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/radial-gradient>
+pub fn radial_gradient(
+    center: Point<f32>,
+    radii: Size<f32>,
+    stops: [LinearColorStop; 2],
+) -> Background {
+    let ellipse = RadialEllipse {
+        center_x: center.x,
+        center_y: center.y,
+        radius_x: radii.width,
+        radius_y: radii.height,
+    };
+    Background {
+        tag: BackgroundTag::RadialGradient,
+        solid: ellipse.into_solid(),
+        colors: stops,
+        ..Default::default()
+    }
+}
+
+/// A color stop in a linear or radial gradient.
 ///
 /// <https://developer.mozilla.org/en-US/docs/Web/CSS/gradient/linear-gradient#linear-color-stop>
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema)]
@@ -971,7 +1130,16 @@ impl Background {
     /// Returns a new background color with the same hue, saturation, and lightness, but with a modified alpha value.
     pub fn opacity(&self, factor: f32) -> Self {
         let mut background = *self;
-        background.solid = background.solid.opacity(factor);
+        match background.tag {
+            // `solid` holds the ellipse, not a color.
+            BackgroundTag::RadialGradient => {}
+            BackgroundTag::Solid
+            | BackgroundTag::LinearGradient
+            | BackgroundTag::PatternSlash
+            | BackgroundTag::Checkerboard => {
+                background.solid = background.solid.opacity(factor);
+            }
+        }
         background.colors = [
             self.colors[0].opacity(factor),
             self.colors[1].opacity(factor),
@@ -983,7 +1151,9 @@ impl Background {
     pub fn is_transparent(&self) -> bool {
         match self.tag {
             BackgroundTag::Solid => self.solid.is_transparent(),
-            BackgroundTag::LinearGradient => self.colors.iter().all(|c| c.color.is_transparent()),
+            BackgroundTag::LinearGradient | BackgroundTag::RadialGradient => {
+                self.colors.iter().all(|c| c.color.is_transparent())
+            }
             BackgroundTag::PatternSlash => self.solid.is_transparent(),
             BackgroundTag::Checkerboard => self.solid.is_transparent(),
         }
@@ -1125,6 +1295,48 @@ mod tests {
         assert_eq!(background.opacity(0.5).colors[1], to.opacity(0.5));
         assert!(!background.is_transparent());
         assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_background_radial_gradient() {
+        let from = linear_color_stop(rgba(0xff0099ff), 0.0);
+        let to = linear_color_stop(rgba(0x00ff99ff), 1.0);
+        let background = radial_gradient(
+            crate::point(0.25, 0.75),
+            crate::size(0.5, 2.0),
+            [from, to],
+        );
+        assert_eq!(background.tag, BackgroundTag::RadialGradient);
+        assert_eq!(background.colors, [from, to]);
+        assert_eq!(background.as_solid(), None);
+
+        // Opacity fades the stops and leaves the ellipse, even where a color's alpha
+        // would be clamped.
+        let faded = background.opacity(0.5);
+        assert_eq!(faded.colors, [from.opacity(0.5), to.opacity(0.5)]);
+        assert_eq!(faded.solid, background.solid);
+        assert!(!background.is_transparent());
+        assert!(background.opacity(0.0).is_transparent());
+    }
+
+    #[test]
+    fn test_background_radial_gradient_serialization_keeps_the_ellipse() {
+        // Values outside the range of a color channel, which a color would clamp.
+        let background = radial_gradient(
+            crate::point(-0.25, 1.5),
+            crate::size(0.75, 2.0),
+            [
+                linear_color_stop(rgba(0xff0000ff), 0.0),
+                linear_color_stop(rgba(0x0000ffff), 1.0),
+            ],
+        )
+        .color_space(ColorSpace::Oklab);
+        let value = serde_json::to_value(background).unwrap();
+        let restored: Background = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, background);
+
+        let solid = serde_json::to_value(solid_background(rgba(0xff0000ff))).unwrap();
+        assert_eq!(solid.get("ellipse"), None);
     }
 
     #[test]

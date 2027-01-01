@@ -26,6 +26,10 @@ fn load_quad(instance_id: u32) -> Quad {
     return b_quads[instance_id];
 }
 
+fn load_quad_solid(instance_id: u32) -> Hsla {
+    return b_quads[instance_id].background.solid;
+}
+
 fn load_shadow(instance_id: u32) -> Shadow {
     return b_shadows[instance_id];
 }

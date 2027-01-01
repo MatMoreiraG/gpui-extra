@@ -166,10 +166,13 @@ struct Background {
     // 1u is LinearGradient
     // 2u is PatternSlash
     // 3u is Checkerboard
+    // 4u is RadialGradient
     tag: u32,
     // 0u is sRGB color
     // 1u is Oklab color
     color_space: u32,
+    // A radial gradient keeps its ellipse here, as fractions of the bounds:
+    // the center in (h, s) and the radii in (l, a).
     solid: Hsla,
     gradient_angle_or_pattern_height: f32,
     colors: array<LinearColorStop, 2>,
@@ -428,7 +431,7 @@ fn prepare_background(background: Background) -> PreparedBackground {
     result.tag = background.tag;
     result.color1 = vec4<f32>(0.0);
 
-    if (background.tag == 1u) {
+    if (background.tag == 1u || background.tag == 4u) {
         // `hsla_to_rgba` returns sRGB, which `ColorSpace::Srgb` mixes as it is.
         // Converting the endpoints to Oklab once avoids converting at every
         // stop evaluation.
@@ -456,6 +459,32 @@ fn dither_offset(position: vec2<f32>) -> f32 {
     return (f32(threshold) + 0.5) * (1.0 / 8.0) - 1.0;
 }
 
+// The color of a linear or radial gradient at `progress` along it.
+fn gradient_color(prepared: PreparedBackground, background: Background, progress: f32,
+    position: vec2<f32>) -> vec4<f32> {
+    let start = background.colors[0].percentage;
+    let end = background.colors[1].percentage;
+    var t: f32;
+    if (end > start) {
+        t = saturate((progress - start) / (end - start));
+    } else {
+        t = step(start, progress);
+    }
+    return finish_gradient(prepared, background.color_space, t, position);
+}
+
+fn finish_gradient(prepared: PreparedBackground, color_space: u32, t: f32,
+    position: vec2<f32>) -> vec4<f32> {
+    var color = mix(prepared.color0, prepared.color1, t);
+    if (color_space == 1u) {
+        color = linear_to_srgba(oklab_to_linear_srgb(color));
+    }
+
+    // Dither to reduce banding in gradients (especially dark/alpha).
+    let dither = dither_offset(position);
+    return vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
+}
+
 fn background_color(prepared: PreparedBackground, background: Background, bounds: Bounds,
     position: vec2<f32>) -> vec4<f32> {
     var color = prepared.color0;
@@ -470,26 +499,24 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
                 * (M_PI_F / 180.0);
             let direction = vec2<f32>(cos(radians), sin(radians));
             let extent = dot(abs(direction), bounds.size);
-            var t = 0.0;
             if (extent > 0.0) {
                 let center = bounds.origin + bounds.size * 0.5;
                 let progress = 0.5 + dot(position - center, direction) / extent;
-                let start = background.colors[0].percentage;
-                let end = background.colors[1].percentage;
-                if (end > start) {
-                    t = saturate((progress - start) / (end - start));
-                } else {
-                    t = step(start, progress);
-                }
+                color = gradient_color(prepared, background, progress, position);
+            } else {
+                color = finish_gradient(prepared, background.color_space, 0.0, position);
             }
-            color = mix(prepared.color0, prepared.color1, t);
-            if (background.color_space == 1u) {
-                color = linear_to_srgba(oklab_to_linear_srgb(color));
+        }
+        case 4u: {
+            // radial gradient
+            let center = bounds.origin + vec2<f32>(background.solid.h, background.solid.s) * bounds.size;
+            let radii = vec2<f32>(background.solid.l, background.solid.a) * bounds.size;
+            // An ellipse without an area leaves every pixel beyond it.
+            var progress = 1e30;
+            if (all(radii > vec2<f32>(0.0))) {
+                progress = length((position - center) / radii);
             }
-
-            // Dither to reduce banding in gradients (especially dark/alpha).
-            let dither = dither_offset(position);
-            color = vec4<f32>(color.rgb + dither * 1.0 / 255.0, color.a + dither * 1.5 / 255.0);
+            color = gradient_color(prepared, background, progress, position);
         }
         case 2u: {
             // pattern slash
@@ -639,6 +666,11 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     quad.background.gradient_angle_or_pattern_height = input.background_params.x;
     quad.background.colors[0].percentage = input.background_params.y;
     quad.background.colors[1].percentage = input.background_params.z;
+    // A radial gradient's ellipse is in `solid`. Only its pixels read the instance
+    // for it, so the other quads don't pay for another varying.
+    if (input.background_tag == 4u) {
+        quad.background.solid = load_quad_solid(input.quad_id);
+    }
     let prepared = PreparedBackground(input.background_color0, input.background_color1,
         input.background_tag);
     let background = background_color(prepared, quad.background, quad.bounds, input.position.xy);

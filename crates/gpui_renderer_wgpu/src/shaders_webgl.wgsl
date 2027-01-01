@@ -213,6 +213,12 @@ fn load_quad(instance_id: u32) -> Quad {
     );
 }
 
+// `background.solid` alone, which starts at word 14 of a quad's 42.
+fn load_quad_solid(instance_id: u32) -> Hsla {
+    var cursor = instance_cursor(instance_id * 42u + 14u);
+    return read_hsla(&cursor);
+}
+
 fn load_shadow(instance_id: u32) -> Shadow {
     var cursor = instance_cursor(instance_id * 30u);
     return Shadow(

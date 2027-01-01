@@ -11,7 +11,7 @@ use gpui::{
     Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PaintedPoints, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PointShape, PointSprite, PolychromeSprite, Quad,
     RenderImageParams, RenderPassBoundary, RenderSvgParams, ScaledPixels, Scene, SharedString,
-    Size, TransformationMatrix, linear_color_stop, linear_gradient,
+    Size, TransformationMatrix, linear_color_stop, linear_gradient, radial_gradient,
 };
 
 /// Channels may differ by this much from the expected value, so the assertions hold across
@@ -146,6 +146,87 @@ fn gradient_preserves_hard_stop_order() -> Result<()> {
         assert_pixel(&image, 42, 2, BLUE);
         assert_pixel(&image, 43, 2, BLUE);
     }
+    Ok(())
+}
+
+/// A red to blue ellipse centered in an 81 by 41 box, with radii of 40 and 20 pixels. The
+/// odd sizes put the center of pixel (40, 20) on the center of the ellipse.
+fn ellipse_gradient(from_position: f32, to_position: f32) -> Background {
+    radial_gradient(
+        gpui::point(0.5, 0.5),
+        gpui::size(40. / 81., 20. / 41.),
+        [
+            linear_color_stop(gpui::red(), from_position),
+            linear_color_stop(gpui::blue(), to_position),
+        ],
+    )
+}
+
+#[test]
+fn radial_gradient_follows_its_ellipse() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let image = render_gradient(renderer.as_mut(), 81, 41, ellipse_gradient(0., 1.))?;
+    assert_pixel(&image, 40, 20, RED);
+    // Halfway along each radius.
+    for (x, y) in [(20, 20), (60, 20), (40, 10), (40, 30)] {
+        assert_pixel(&image, x, y, [128, 0, 128, 255]);
+    }
+    // On and beyond the ellipse.
+    for (x, y) in [(0, 20), (80, 20), (40, 0), (40, 40), (0, 0), (80, 40)] {
+        assert_pixel(&image, x, y, BLUE);
+    }
+
+    let oklab = ellipse_gradient(0., 1.).color_space(ColorSpace::Oklab);
+    let image = render_gradient(renderer.as_mut(), 81, 41, oklab)?;
+    assert_pixel(&image, 60, 20, [140, 83, 162, 255]);
+    assert_pixel(&image, 40, 30, [140, 83, 162, 255]);
+
+    let image = render_gradient(renderer.as_mut(), 81, 41, ellipse_gradient(0.5, 0.5))?;
+    assert_pixel(&image, 59, 20, RED);
+    assert_pixel(&image, 61, 20, BLUE);
+
+    let flat = radial_gradient(
+        gpui::point(0.5, 0.5),
+        gpui::size(0., 0.5),
+        [
+            linear_color_stop(gpui::red(), 0.),
+            linear_color_stop(gpui::blue(), 1.),
+        ],
+    );
+    let image = render_gradient(renderer.as_mut(), 81, 41, flat)?;
+    assert_pixel(&image, 40, 20, BLUE);
+    Ok(())
+}
+
+#[test]
+fn radial_gradient_follows_corners_clips_and_opacity_groups() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    let mut quad = solid_quad(0., 0., 81., 41., gpui::black());
+    quad.background = ellipse_gradient(0., 1.);
+    quad.corner_radii = Corners::all(ScaledPixels(12.));
+    // The clip reaches past the quad's right side, leaving those corners to the quad's radii.
+    let clip = ContentMask::rounded(
+        Bounds::new(
+            gpui::point(gpui::px(20.), gpui::px(0.)),
+            gpui::size(gpui::px(81.), gpui::px(41.)),
+        ),
+        Corners::all(gpui::px(12.)),
+    );
+    let mut clipped = quad;
+    clipped.content_mask = scene.scale_content_mask(&clip, 1.);
+    scene.insert_render_pass_boundary(RenderPassBoundary::BeginGroup { opacity: 0.5 });
+    scene.insert_primitive(clipped);
+    scene.insert_render_pass_boundary(RenderPassBoundary::EndGroup);
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(81, 41))?;
+
+    assert_pixel(&image, 40, 20, [128, 0, 0, 255]);
+    assert_pixel(&image, 20, 20, [64, 0, 64, 255]);
+    // Left of the clip, in the clip's rounded corner and in the quad's rounded corner.
+    assert_pixel(&image, 19, 20, BLACK);
+    assert_pixel(&image, 20, 0, BLACK);
+    assert_pixel(&image, 80, 0, BLACK);
     Ok(())
 }
 
